@@ -87,7 +87,10 @@ export class Ledger {
          WHERE m.group_jid = ? AND m.active = 1`
       )
       .all(groupJid) as { jid: string; name: string }[];
-    return rows;
+    // Members who never messaged have no push_name — show "+91…" not a raw JID.
+    return rows.map((r) =>
+      r.name.includes("@") ? { ...r, name: "+" + r.name.split("@")[0].split(":")[0] } : r
+    );
   }
 
   /** Groups a user belongs to (active). */

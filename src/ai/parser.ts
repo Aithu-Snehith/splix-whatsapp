@@ -192,6 +192,7 @@ Context:
 
 Rules:
 - "paid X for Y" with no participants mentioned → participants "all" (whole group), payer "me".
+- If the message NAMES the payer ("Arjun paid 300 for chai"), payer = that name copied as written — NEVER substitute "me" for a named payer, even when the name matches no listed member (the system will ask the sender who it is and learn the name).
 - The payer usually shares the cost; include them in participants unless the message says otherwise (e.g. "I paid for their tickets, not mine").
 - "split between/among A, B, C" → those exact people. "everyone except A" → participants "all" with exclude [A].
 - Person references: match them against the group members list — people use short forms, nicknames, and misspellings ("sneh", "ravi bhai" → the member they obviously mean). When a reference clearly points to ONE listed member, output that member's name EXACTLY as listed (drop any "(aka ...)" part). STRICT threshold: the reference must visibly derive from the member's name or a listed nickname (shared prefix, contained substring, obvious typo). Random initials or unrelated words ("bj", "xy") match NOBODY — copy them as written; the system will ask the sender who they meant. A wrong guess silently corrupts the ledger; asking costs one message. When in doubt, copy as written.
