@@ -159,7 +159,7 @@ export class MessageHandler {
     if (process.env.SPLIX_DEBUG) {
       const roster = isGroup ? this.ledger.members(chatJid).map((m) => m.name) : [];
       console.log(
-        `[debug] text=${JSON.stringify(text)} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
+        `[debug] from=${this.ledger.displayName(senderJid)} ${isGroup ? "group" : "DM"} text=${JSON.stringify(text)} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
       );
     }
     if (!intent || intent.type === "none") {
@@ -178,6 +178,9 @@ export class MessageHandler {
     }
 
     const result = await this.service.execute(intent, execCtx);
+    if (process.env.SPLIX_DEBUG && result.reply) {
+      console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
+    }
     if (reacted) await this.react(msg, result.clarify ? "🤔" : "✅");
     if (result.clarify && isGroup) {
       this.pendingClarify.set(pkey, {
@@ -249,8 +252,12 @@ export class MessageHandler {
         : null;
     }
 
-    const members = ctx.isGroup ? this.ledger.members(ctx.chatJid) : [];
     const groups = ctx.isGroup ? [] : this.ledger.groupsOf(ctx.senderJid);
+    // In DMs there's no chat roster — give the LLM the people from all the
+    // sender's groups so "I paid manu 450" resolves to a person, not a description.
+    const members = ctx.isGroup
+      ? this.ledger.members(ctx.chatJid)
+      : [...new Map(groups.flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])).values()];
     // Include learned nicknames so the LLM recognizes them instantly.
     const nicksByJid = new Map<string, string[]>();
     if (ctx.isGroup) {

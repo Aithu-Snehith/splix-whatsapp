@@ -183,7 +183,7 @@ function systemPrompt(ctx: ParseContext): string {
 Context:
 - Chat type: ${ctx.isGroup ? "GROUP chat" : "private DM with the bot"}
 - Sender: ${ctx.senderName}
-- ${ctx.isGroup ? `Group members: ${ctx.memberNames.join(", ")}` : `Sender's groups: ${ctx.groupNames.join(", ") || "(none known)"}`}
+- ${ctx.isGroup ? `Group members: ${ctx.memberNames.join(", ")}` : `Sender's groups: ${ctx.groupNames.join(", ") || "(none known)"}\n- People across their groups: ${ctx.memberNames.join(", ") || "(none known)"}`}
 - Default currency: ${config.currency}${
     ctx.quotedFromBot
       ? `\n- The sender is REPLYING to this earlier message from you (the bot): """${ctx.quotedFromBot}"""\n  Interpret their message in the context of that reply.`
@@ -200,9 +200,10 @@ Rules:
 - Removing an entry → delete_entry. "delete e5" / "remove s3" → ref as given. "delete the dinner expense" → ref "dinner". If the sender is REPLYING to a confirmation (reply context above, which may name its entry ref) and says it was wrong / a mistake / cancel (ANY language — "wrong", "galat", "tappu") → delete_entry with that entry's ref (or no ref; the system knows which message they replied to).
 - Correcting an entry → edit_entry: "it was 200 not 2000" / "make e5 350" / "actually that was for drinks" → newAmount and/or newDescription, ref same rules as delete_entry.
 - "undo" alone (no reply context) → undo (removes the latest entry). A bare complaint like "this is wrong" with NO reply context → type "none" with a reply asking which entry they mean (they can quote it or give its ref).
-- Amounts like "1.2k" → 1200. Ignore currency symbols; just the number.
+- Amounts like "1.2k" → 1200. Ignore currency symbols; just the number. Preserve decimals EXACTLY: "449.99" → 449.99, never round or truncate.
 - "I paid B 500" / "sent B 500" / "settled with B" / "gave B 500 back" / "A transferred 500 to B" → settle intent (from A or "me", to B). A settlement repays a debt; it is NOT a shared expense.
 - Questions like "who owes what", "hisab", "balance?" → balance. "what did we spend" → stats. "show expenses" → history.
+- "how much do I owe" / "my balance": in a GROUP → balance; in a DM → overall. NEVER refuse a money question — every owe/balance/spend question maps to balance, overall, history, or stats.
 - DM only: "what do I owe overall / across groups" → overall; "my groups" → list_groups. If the user names a group ("in goa trip"), set groupName.
 - "web ledger" / "dashboard" / "link to the ledger" → web_ledger. "new link" / "rotate the link" → web_ledger with rotate true.
 - "call me X" / "my name is X" → set_alias, alias X, no target (the sender).
