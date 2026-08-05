@@ -21,6 +21,7 @@ export async function startConnection(cb: ConnectionCallbacks): Promise<void> {
     logger,
     markOnlineOnConnect: false, // don't suppress the owner phone's notifications
     syncFullHistory: false,
+    generateHighQualityLinkPreview: true, // web-ledger links render as tappable cards
   });
 
   sock.ev.on("creds.update", saveCreds);
