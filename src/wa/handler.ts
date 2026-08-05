@@ -92,6 +92,16 @@ export class MessageHandler {
     const senderJid = isGroup
       ? canonicalJid(msg.key.participantAlt, msg.key.participant)
       : canonicalJid(msg.key.remoteJidAlt, chatJid);
+    // LID → phone-number mapping from group metadata: mentions arrive as
+    // @lid ids, but the ledger stores phone JIDs.
+    const lidToPn = new Map<string, string>();
+    if (isGroup) {
+      const meta = this.metaCache.get(chatJid)?.meta ?? (await this.groupMeta(chatJid));
+      for (const p of meta.participants) {
+        if (p.id?.endsWith("@lid") && p.phoneNumber)
+          lidToPn.set(bareId(p.id), canonicalJid(p.phoneNumber));
+      }
+    }
     const pushName = msg.pushName ?? undefined;
     if (process.env.SPLIX_DEBUG && pushName && this.ledger.pushNameOf(senderJid) !== pushName) {
       console.log(
@@ -106,8 +116,16 @@ export class MessageHandler {
       msg.message.extendedTextMessage?.contextInfo ??
       msg.message.imageMessage?.contextInfo ??
       undefined;
-    const mentionedJids = (ctxInfo?.mentionedJid ?? []).map((j: string) => canonicalJid(j));
+    const mentionedJids = (ctxInfo?.mentionedJid ?? []).map(
+      (j: string) => lidToPn.get(bareId(j)) ?? canonicalJid(j)
+    );
     const bot = this.botIds();
+    // Normalize mention text: translate @lid digits to phone digits (so they
+    // match ledger members), then drop mentions of the bot itself entirely.
+    let cleanText = text;
+    for (const [lid, pn] of lidToPn) cleanText = cleanText.split("@" + lid).join("@" + bareId(pn));
+    for (const b of bot) cleanText = cleanText.replace(new RegExp(`@${b}\\b[\\s,:]*`, "g"), "");
+    cleanText = cleanText.trim();
     // If this is a reply to one of the bot's own messages, capture that message's
     // text so the LLM has the conversational context ("idhi tappu" → about what?),
     // and trace it to the exact ledger entry the replied-to confirmation anchors.
@@ -143,7 +161,7 @@ export class MessageHandler {
     else if (pending) {
       let answeredJid: string | undefined;
       try {
-        answeredJid = resolvePerson(text.trim(), senderJid, pending.candidates, cleanMentions);
+        answeredJid = resolvePerson(cleanText, senderJid, pending.candidates, cleanMentions);
       } catch {
         /* not an answer — treat as a normal message below */
       }
@@ -172,7 +190,7 @@ export class MessageHandler {
 
     // 👀 as soon as we hand the message to the LLM, so the sender knows it was picked up.
     let reacted = false;
-    const intent = await this.parse(text, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot }, image, async () => {
+    const intent = await this.parse(cleanText, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot }, image, async () => {
       if (isGroup) {
         reacted = true;
         await this.react(msg, "👀");
@@ -181,7 +199,7 @@ export class MessageHandler {
     if (process.env.SPLIX_DEBUG) {
       const roster = isGroup ? this.ledger.members(chatJid).map((m) => m.name) : [];
       console.log(
-        `[debug] from=${this.ledger.displayName(senderJid)} ${isGroup ? "group" : "DM"} text=${JSON.stringify(text)} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
+        `[debug] from=${this.ledger.displayName(senderJid)} ${isGroup ? "group" : "DM"} text=${JSON.stringify(text)}${cleanText !== text.trim() ? ` clean=${JSON.stringify(cleanText)}` : ""} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
       );
     }
     if (!intent || intent.type === "none") {
@@ -236,11 +254,7 @@ export class MessageHandler {
     onLlmStart?: () => Promise<void>
   ): Promise<Intent | null> {
     const stripped = ctx.wasAddressed
-      ? text
-          .trim()
-          .replace(/^(?:@\d{5,}[\s,:]*)+/, "") // leading numeric @mention(s) of the bot
-          .replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "")
-          .trim()
+      ? text.trim().replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "").trim()
       : text.trim();
 
     // Text-only shortcuts don't apply when a photo is attached — the image is
