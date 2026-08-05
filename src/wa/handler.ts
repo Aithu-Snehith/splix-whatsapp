@@ -236,7 +236,11 @@ export class MessageHandler {
     onLlmStart?: () => Promise<void>
   ): Promise<Intent | null> {
     const stripped = ctx.wasAddressed
-      ? text.trim().replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "")
+      ? text
+          .trim()
+          .replace(/^(?:@\d{5,}[\s,:]*)+/, "") // leading numeric @mention(s) of the bot
+          .replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "")
+          .trim()
       : text.trim();
 
     // Text-only shortcuts don't apply when a photo is attached — the image is
