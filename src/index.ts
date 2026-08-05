@@ -51,5 +51,22 @@ await startConnection({
     sock.ev.on("groups.update", (updates) => {
       for (const u of updates) if (u.id) handler.invalidateGroup(u.id);
     });
+
+    // Passive name harvesting: WhatsApp occasionally pushes contact records
+    // (push names) to linked sessions. Low yield on a fresh account, but free —
+    // sometimes fills in a member's name before their first message.
+    const harvestContacts = (contacts: { id?: string | null; notify?: string | null }[]) => {
+      for (const c of contacts) {
+        if (!c.id || !c.notify) continue;
+        const jid = canonicalJid(c.id);
+        if (!jid.endsWith("@s.whatsapp.net")) continue; // ledger keys on phone JIDs
+        if (process.env.SPLIX_DEBUG) {
+          console.log(`[debug] contact sync: +${bareId(jid)} → "${c.notify}"`);
+        }
+        ledger.upsertUser(jid, c.notify);
+      }
+    };
+    sock.ev.on("contacts.upsert", harvestContacts);
+    sock.ev.on("contacts.update", (us) => harvestContacts(us as { id?: string; notify?: string }[]));
   },
 });
