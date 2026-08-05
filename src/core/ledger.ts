@@ -93,6 +93,25 @@ export class Ledger {
     );
   }
 
+  /** Raw name sources per member — for debugging where names come from. */
+  rosterDetails(groupJid: string): { jid: string; pushName: string | null; alias: string | null }[] {
+    return this.db
+      .prepare(
+        `SELECT u.jid, u.push_name AS pushName, u.alias
+         FROM memberships m JOIN users u ON u.jid = m.user_jid
+         WHERE m.group_jid = ? AND m.active = 1`
+      )
+      .all(groupJid) as { jid: string; pushName: string | null; alias: string | null }[];
+  }
+
+  /** Currently stored push name (null if the user never messaged). */
+  pushNameOf(jid: string): string | null {
+    const row = this.db.prepare(`SELECT push_name AS n FROM users WHERE jid = ?`).get(jid) as
+      | { n: string | null }
+      | undefined;
+    return row?.n ?? null;
+  }
+
   /** Groups a user belongs to (active). */
   groupsOf(userJid: string): { jid: string; name: string }[] {
     return this.db

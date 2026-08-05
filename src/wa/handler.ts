@@ -56,6 +56,16 @@ export class MessageHandler {
       this.ledger.upsertUser(mJid, p.notify ?? p.name);
     }
     this.ledger.syncMembers(jid, memberJids);
+    if (process.env.SPLIX_DEBUG) {
+      const roster = this.ledger
+        .rosterDetails(jid)
+        .map((d) => {
+          const phone = "+" + d.jid.split("@")[0].split(":")[0];
+          return `${phone} push=${d.pushName ?? "∅"} alias=${d.alias ?? "∅"}`;
+        })
+        .join("  |  ");
+      console.log(`[debug] roster "${meta.subject}": ${roster}`);
+    }
     return meta;
   }
 
@@ -76,6 +86,11 @@ export class MessageHandler {
       ? canonicalJid(msg.key.participantAlt, msg.key.participant)
       : canonicalJid(msg.key.remoteJidAlt, chatJid);
     const pushName = msg.pushName ?? undefined;
+    if (process.env.SPLIX_DEBUG && pushName && this.ledger.pushNameOf(senderJid) !== pushName) {
+      console.log(
+        `[debug] learned push name: +${senderJid.split("@")[0].split(":")[0]} → "${pushName}"`
+      );
+    }
     this.ledger.upsertUser(senderJid, pushName);
 
     if (isGroup) await this.groupMeta(chatJid);
