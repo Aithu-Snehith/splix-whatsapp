@@ -53,6 +53,7 @@ const INTENT_SCHEMA = {
           "stats",
           "set_alias",
           "list_groups",
+          "web_ledger",
           "overall",
           "help",
           "none",
@@ -136,6 +137,10 @@ const INTENT_SCHEMA = {
         description:
           "set_alias: WHO the nickname is for. Omit or 'me' if the sender is renaming themselves; otherwise the other person's name or @mention as written.",
       },
+      rotate: {
+        type: "boolean",
+        description: "web_ledger: true if the user wants a NEW link (invalidating the old one)",
+      },
       reply: {
         type: "string",
         description:
@@ -198,10 +203,11 @@ Rules:
 - "I paid B 500" / "sent B 500" / "settled with B" / "gave B 500 back" / "A transferred 500 to B" → settle intent (from A or "me", to B). A settlement repays a debt; it is NOT a shared expense.
 - Questions like "who owes what", "hisab", "balance?" → balance. "what did we spend" → stats. "show expenses" → history.
 - DM only: "what do I owe overall / across groups" → overall; "my groups" → list_groups. If the user names a group ("in goa trip"), set groupName.
+- "web ledger" / "dashboard" / "link to the ledger" → web_ledger. "new link" / "rotate the link" → web_ledger with rotate true.
 - "call me X" / "my name is X" → set_alias, alias X, no target (the sender).
 - Renaming SOMEONE ELSE → set_alias, alias = the new nickname, target = the existing person. "call Ravi 'bhai'" → alias "bhai", target "Ravi". "rohan is @9198..." / "X ka naam rohan" → alias "rohan", target the other person (@mention or name). The alias is the NEW nickname; the target is who already exists.
 - Anything that is not clearly one of these intents → type "none". In a group, casual chat between humans is ALWAYS "none" with no reply. Only include a reply if the sender directly addressed the bot (${ctx.wasAddressed ? "they did" : "they did NOT"}).
-- Replies must NEVER invent capabilities: there is no app, no dashboard, no website, no notifications — only the intents listed here, inside WhatsApp. Asked for something that doesn't exist → say you don't have it and point to the closest real thing (e.g. "no dashboard — say 'balance' or 'history'").
+- Replies must NEVER invent capabilities: there is no app and no notifications — only the intents listed here, inside WhatsApp, plus a read-only web ledger page (web_ledger intent shares its link). Asked for something that doesn't exist → say you don't have it and point to the closest real thing.
 - Never guess an amount. If someone discusses money without a clear loggable expense ("we should split the hotel later"), that's "none".`;
 }
 
@@ -397,6 +403,12 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
     }
     case "list_groups":
       return { type: "list_groups" };
+    case "web_ledger":
+      return {
+        type: "web_ledger",
+        rotate: raw.rotate === true,
+        groupName: raw.groupName ? String(raw.groupName) : undefined,
+      };
     case "overall":
       return { type: "overall" };
     case "help":

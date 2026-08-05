@@ -4,10 +4,12 @@ import { Ledger } from "./core/ledger.js";
 import { MessageHandler } from "./wa/handler.js";
 import { startConnection } from "./wa/connection.js";
 import { aiAvailable } from "./ai/parser.js";
+import { startWebServer } from "./web/server.js";
 import { canonicalJid, bareId } from "./wa/jids.js";
 
 const db = openDb(config.dbPath);
 const ledger = new Ledger(db);
+startWebServer(ledger);
 
 console.log(`Splix starting — AI parsing: ${aiAvailable() ? `ON (${config.provider}: ${config.model})` : "OFF (commands only — set ANTHROPIC_API_KEY or OPENAI_API_KEY to enable)"}`);
 

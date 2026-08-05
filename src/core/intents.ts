@@ -16,6 +16,7 @@ export type Intent =
   | StatsIntent
   | SetAliasIntent
   | ListGroupsIntent
+  | WebLedgerIntent
   | OverallIntent
   | HelpIntent
   | NoneIntent;
@@ -113,6 +114,13 @@ export interface SetAliasIntent {
 
 export interface ListGroupsIntent {
   type: "list_groups";
+}
+
+/** Share the group's read-only web-ledger link (rotate = invalidate old link). */
+export interface WebLedgerIntent {
+  type: "web_ledger";
+  rotate?: boolean;
+  groupName?: string;
 }
 
 /** DM: net position across all groups. */

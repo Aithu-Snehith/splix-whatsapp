@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
 import { equalShares, weightedShares, simplifyDebts, type Transfer } from "./simplify.js";
 
 export interface SplitSpec {
@@ -344,6 +345,32 @@ export class Ledger {
     return this.db
       .prepare(`SELECT group_jid AS groupJid, kind, tx_id AS txId FROM message_refs WHERE msg_id = ?`)
       .get(msgId) as ReturnType<Ledger["lookupMessageRef"]>;
+  }
+
+  /** Stable web-ledger link token for a group (capability URL). */
+  getOrCreateWebToken(groupJid: string): string {
+    const row = this.db.prepare(`SELECT token FROM web_tokens WHERE group_jid = ?`).get(groupJid) as
+      | { token: string }
+      | undefined;
+    if (row) return row.token;
+    const token = randomBytes(16).toString("base64url");
+    this.db.prepare(`INSERT INTO web_tokens (group_jid, token) VALUES (?, ?)`).run(groupJid, token);
+    return token;
+  }
+
+  /** Invalidate the old link and mint a new one. */
+  rotateWebToken(groupJid: string): string {
+    this.db.prepare(`DELETE FROM web_tokens WHERE group_jid = ?`).run(groupJid);
+    return this.getOrCreateWebToken(groupJid);
+  }
+
+  groupByToken(token: string): { jid: string; name: string } | undefined {
+    return this.db
+      .prepare(
+        `SELECT g.jid, COALESCE(g.name, g.jid) AS name
+         FROM web_tokens t JOIN groups g ON g.jid = t.group_jid WHERE t.token = ?`
+      )
+      .get(token) as { jid: string; name: string } | undefined;
   }
 
   /** Recent live expenses whose description matches free text (for "delete the dinner one"). */

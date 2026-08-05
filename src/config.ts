@@ -59,4 +59,8 @@ export const config = {
    * replied to, or called by name — simple and deterministic.
    */
   autoCapture: process.env.SPLIX_AUTO_CAPTURE === "1",
+  /** Port for the read-only web ledger. 0 disables it. */
+  webPort: Number(process.env.SPLIX_WEB_PORT ?? 8080),
+  /** Public base URL used when sharing web-ledger links. */
+  webBase: process.env.SPLIX_WEB_BASE ?? `http://localhost:${process.env.SPLIX_WEB_PORT ?? 8080}`,
 };

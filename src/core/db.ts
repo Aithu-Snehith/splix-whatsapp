@@ -32,6 +32,11 @@ export function openDb(path: string): Database.Database {
       tx_id INTEGER NOT NULL,
       created_at INTEGER DEFAULT (unixepoch())
     );
+    CREATE TABLE IF NOT EXISTS web_tokens (
+      group_jid TEXT PRIMARY KEY REFERENCES groups(jid),
+      token TEXT NOT NULL UNIQUE,       -- unguessable capability URL segment
+      created_at INTEGER DEFAULT (unixepoch())
+    );
     CREATE TABLE IF NOT EXISTS nicknames (
       group_jid TEXT NOT NULL REFERENCES groups(jid),
       nickname TEXT NOT NULL,           -- normalized lowercase, learned from chat

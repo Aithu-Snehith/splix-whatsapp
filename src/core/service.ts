@@ -79,6 +79,18 @@ export class Service {
             return { reply: "I don't see you in any groups yet. Add me to a WhatsApp group and log an expense!" };
           return { reply: "*Your groups:*\n" + groups.map((g) => `• ${g.name}`).join("\n") };
         }
+        case "web_ledger": {
+          const group = this.targetGroup(intent.groupName, ctx);
+          const token = intent.rotate
+            ? this.ledger.rotateWebToken(group.jid)
+            : this.ledger.getOrCreateWebToken(group.jid);
+          const url = `${config.webBase}/g/${token}`;
+          return {
+            reply: intent.rotate
+              ? `🔄 New web ledger link (the old one no longer works):\n${url}`
+              : `📊 Web ledger — *${group.name}*:\n${url}\n_Read-only, live. Anyone with the link can view; say "new link" to rotate it._`,
+          };
+        }
         case "overall":
           return this.overall(ctx);
         case "help":
@@ -437,6 +449,7 @@ ${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normall
 • "Ravi paid 800 for cabs, everyone except Anu"
 • "I paid Ravi 500" _(records a settlement)_
 • "balance" · "history" · "undo" · "total"
+• "dashboard" — live web ledger link
 • "call me <name>" to set your name
 
 Commands work too: /add 500 lunch · /paid Ravi 300 · /balance · /help`;

@@ -234,6 +234,8 @@ export class MessageHandler {
         help: { type: "help" },
         total: { type: "stats" },
         stats: { type: "stats" },
+        dashboard: { type: "web_ledger" },
+        ledger: { type: "web_ledger" },
       };
       if (quick[lower]) return quick[lower];
 
