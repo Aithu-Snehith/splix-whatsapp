@@ -91,6 +91,9 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta property="og:title" content="📊 ${esc(group.name)} — group ledger">
+<meta property="og:description" content="Live balances, who-pays-who, and every expense. Tap to view.">
+<meta property="og:site_name" content="Splix">
 <title>${esc(group.name)} — Splix</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#16202a; --muted:#68737f; --line:#e6e9ed;

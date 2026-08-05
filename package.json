@@ -19,6 +19,7 @@
     "@whiskeysockets/baileys": "^7.0.0-rc14",
     "better-sqlite3": "^13.0.2",
     "dotenv": "^17.4.2",
+    "link-preview-js": "^3.2.0",
     "openai": "^7.4.0",
     "pino": "^10.3.1",
     "qrcode-terminal": "^0.12.0"

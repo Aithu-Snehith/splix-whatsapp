@@ -413,7 +413,13 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
       return { type: "overall" };
     case "help":
       return { type: "help" };
-    default:
-      return { type: "none", reply: raw.reply ? String(raw.reply) : undefined };
+    default: {
+      // Strip URLs from free-text replies: the bot must never relay a
+      // user-planted link (outgoing links get auto-fetched for previews → SSRF).
+      const reply = raw.reply
+        ? String(raw.reply).replace(/https?:\/\/\S+/gi, "").trim() || undefined
+        : undefined;
+      return { type: "none", reply };
+    }
   }
 }
