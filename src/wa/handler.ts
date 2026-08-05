@@ -45,6 +45,13 @@ export class MessageHandler {
     const hit = this.metaCache.get(jid);
     if (!force && hit && Date.now() - hit.at < META_TTL_MS) return hit.meta;
     const meta = await this.sock.groupMetadata(jid);
+    if (process.env.SPLIX_DEBUG) {
+      // The UNTOUCHED payload WhatsApp returns for this group — everything we
+      // will ever know before members speak comes from exactly this.
+      console.log(
+        `[debug] raw WhatsApp group meta "${meta.subject}": ${JSON.stringify(meta.participants)}`
+      );
+    }
     this.metaCache.set(jid, { meta, at: Date.now() });
     // keep ledger roster in sync
     this.ledger.upsertGroup(jid, meta.subject);
