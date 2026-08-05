@@ -1,0 +1,62 @@
+import "dotenv/config";
+
+export type Provider = "anthropic" | "openai" | "none";
+
+const anthropicKey = process.env.ANTHROPIC_API_KEY ?? "";
+const openaiKey = process.env.OPENAI_API_KEY ?? "";
+
+/**
+ * Pick the LLM provider. Explicit SPLIX_PROVIDER wins; otherwise we infer
+ * from whichever key is present (preferring Anthropic if both are set).
+ */
+function resolveProvider(): Provider {
+  const explicit = (process.env.SPLIX_PROVIDER ?? "").toLowerCase().trim();
+  if (explicit === "anthropic" || explicit === "openai") return explicit;
+  if (explicit && explicit !== "none") {
+    console.warn(`Unknown SPLIX_PROVIDER="${explicit}", ignoring.`);
+  }
+  if (anthropicKey) return "anthropic";
+  if (openaiKey) return "openai";
+  return "none";
+}
+
+const provider = resolveProvider();
+
+/** Sensible per-provider default model when SPLIX_MODEL is not set. */
+const defaultModel: Record<Provider, string> = {
+  anthropic: "claude-haiku-4-5",
+  openai: "gpt-4o-mini",
+  none: "",
+};
+
+export const config = {
+  /** Which LLM backend to use for natural-language parsing. */
+  provider,
+  /** Anthropic API key. Used when provider === "anthropic". */
+  anthropicApiKey: anthropicKey,
+  /** OpenAI API key. Used when provider === "openai". */
+  openaiApiKey: openaiKey,
+  /** Model used for parsing messages into intents. Defaults depend on provider. */
+  model: process.env.SPLIX_MODEL ?? defaultModel[provider],
+  /**
+   * Model for bill-photo reading. Real receipts need a stronger eye than chat
+   * parsing: default gpt-4o on OpenAI (only image messages pay for it).
+   */
+  visionModel:
+    process.env.SPLIX_VISION_MODEL ??
+    (provider === "openai" ? "gpt-4o" : (process.env.SPLIX_MODEL ?? defaultModel[provider])),
+  /** Where the SQLite DB lives. */
+  dbPath: process.env.SPLIX_DB ?? "./data/splix.db",
+  /** Where the WhatsApp auth session lives (never commit this). */
+  authDir: process.env.SPLIX_AUTH ?? "./data/auth",
+  /** Default currency symbol for display. */
+  currency: process.env.SPLIX_CURRENCY ?? "₹",
+  /** Bot display name, used in help text and to detect being addressed by name. */
+  botName: process.env.SPLIX_NAME ?? "Splix",
+  /**
+   * When true, the bot also watches un-mentioned group messages for expenses
+   * (keyword pre-filter + LLM). Default off: it only acts when @mentioned,
+   * replied to, or called by name — simple and deterministic.
+   */
+  autoCapture: process.env.SPLIX_AUTO_CAPTURE === "1",
+};

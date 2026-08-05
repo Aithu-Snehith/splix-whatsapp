@@ -1,0 +1,81 @@
+# Splix — Usage Guide
+
+Add the bot's number to any WhatsApp group.
+
+**One rule: mention the bot.** In a group, Splix only acts when you **@mention it**,
+**reply to one of its messages**, or start your message with its name
+(`Splix, balance`). Everything else in the chat is ignored — it never guesses.
+After the mention, just talk normally — no syntax to learn.
+
+In **DMs** there's nothing to mention — every message is for the bot.
+
+## Logging expenses (plain language)
+
+| You type | What happens |
+|---|---|
+| `paid 1840 for dinner` | Split equally among the whole group, you paid |
+| `paid 1200 for cab, everyone except Anu` | Whole group minus Anu |
+| `spent 600 on chai, split with Ravi` | Just you and Ravi |
+| `Ravi paid 2000 for the hotel` | Log an expense someone else paid |
+| `paid 900 for tickets — 300 each Ravi, Anu, me` | Exact amounts |
+
+## Bill photos 📸
+
+Snap the bill, attach it with a caption mentioning the bot:
+
+| You send | What happens |
+|---|---|
+| 📷 + `@Splix split this among us` | Reads the grand total, splits equally |
+| 📷 + `@Splix split this — drinks only me & Ravi` | Item-aware: drinks → you two, rest shared, taxes proportional |
+| Reply `@Splix split this with everyone` to an earlier bill photo | Same, for a photo already in the chat |
+
+The confirmation shows what it read (total + allocation line 📋) — **check it**.
+Wrong reading? Reply "wrong" to delete, or "it was 1840" to correct. The bot
+reads the bill; all math is computed exactly, to the paisa.
+
+## Settling up
+
+| You type | What happens |
+|---|---|
+| `I paid Ravi 500` / `settled with Ravi` | Records a repayment (not a shared expense) |
+| `balance` / `who owes what` / `hisab` | Balances + the simplest way to settle |
+| `remind` | Posts a dues reminder in the group |
+
+## Names & nicknames
+
+Use whatever you call people — short forms and nicknames are fine.
+- If it's obvious ("sneh" → Snehith), the bot just proceeds.
+- If it's not sure, it asks: *"🤔 I don't know 'arjun' yet — who do you mean?"*
+  Reply with the name (or @mention) — it **learns the nickname** and completes
+  your original request in one go. Next time it's instant.
+- `call me <name>` sets what the bot calls **you**.
+
+## Reading the bot's signals (group chats)
+
+| Signal | Meaning |
+|---|---|
+| 👀 reaction | Picked your message up, thinking |
+| ✅ reaction + reply | Done — logged/answered |
+| 🤔 reaction | It's asking you something (see its reply) |
+| No reaction, no reply | You didn't mention it — it stayed out of the chat |
+
+**A mentioned message always gets a response** — if it can't parse you, it says so.
+
+> Optional: set `SPLIX_AUTO_CAPTURE=1` in `.env` to also watch un-mentioned
+> messages for expenses (the old behavior — convenient but less predictable).
+
+## Other things it understands
+
+`history` · `undo` (removes the last expense) · `total` / `stats` · `help`
+
+## DM the bot directly
+
+- `what do I owe overall?` — net position across all your groups
+- `balance in Goa Trip` — any group's balances, privately
+- `paid 500 for snacks in Flat 402` — log remotely into a group
+- `my groups` — list groups it shares with you
+- `remind everyone in Flat 402` — nudge a group from DM
+
+## Fallback commands (work even without AI)
+
+`/add 500 lunch @Ravi @Anu` · `/paid Ravi 300` · `/balance` · `/history` · `/undo` · `/help`

@@ -1,0 +1,450 @@
+import type { Ledger } from "./ledger.js";
+import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
+import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
+import { weightedShares } from "./simplify.js";
+import { config } from "../config.js";
+
+export interface ExecContext {
+  chatJid: string;
+  isGroup: boolean;
+  senderJid: string;
+  mentionedJids: string[];
+  /** Entry the sender's message refers to (they replied to its confirmation). */
+  replyRef?: { kind: "expense" | "settlement"; id: number };
+}
+
+export interface ExecResult {
+  reply?: string;
+  /** Additional message to post into a group (e.g. DM-triggered reminder). */
+  toGroup?: { jid: string; text: string };
+  /**
+   * Set when a person reference couldn't be resolved and the bot asked the
+   * sender to clarify. The handler stashes the intent and, when the sender
+   * answers, learns the nickname and re-executes.
+   */
+  clarify?: { ref: string; candidates: Member[] };
+  /** Entry this reply confirms — the handler anchors the sent message to it. */
+  txRef?: { kind: "expense" | "settlement"; id: number };
+}
+
+const toCents = (amount: number) => Math.round(amount * 100);
+
+export function fmtMoney(cents: number, cur = config.currency): string {
+  const v = Math.abs(cents) / 100;
+  const s = Number.isInteger(v) ? v.toLocaleString("en-IN") : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${cur}${s}`;
+}
+
+export class Service {
+  constructor(private ledger: Ledger) {}
+
+  async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
+    try {
+      switch (intent.type) {
+        case "add_expense":
+          return this.addExpense(intent, ctx);
+        case "settle":
+          return this.settle(intent, ctx);
+        case "balance":
+          return this.balance(intent, ctx);
+        case "history":
+          return this.history(intent.limit ?? 10, intent.groupName, ctx);
+        case "undo":
+          return this.undo(intent.groupName, ctx);
+        case "delete_entry":
+          return this.deleteEntry(intent.ref, intent.groupName, ctx);
+        case "edit_entry":
+          return this.editEntry(intent, ctx);
+        case "remind":
+          return this.remind(intent.groupName, ctx);
+        case "stats":
+          return this.stats(intent.groupName, ctx);
+        case "set_alias": {
+          if (intent.target && ctx.isGroup) {
+            // Teach a nickname for someone else — never changes their display name.
+            const targetJid = this.resolve(intent.target, ctx.chatJid, ctx);
+            if (targetJid === ctx.senderJid) {
+              this.ledger.setAlias(ctx.senderJid, intent.alias);
+              return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };
+            }
+            this.ledger.learnNickname(ctx.chatJid, intent.alias, targetJid);
+            return { reply: `Noted — "${intent.alias}" means ${this.ledger.displayName(targetJid)} here. 👍` };
+          }
+          this.ledger.setAlias(ctx.senderJid, intent.alias);
+          return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };
+        }
+        case "list_groups": {
+          const groups = this.ledger.groupsOf(ctx.senderJid);
+          if (groups.length === 0)
+            return { reply: "I don't see you in any groups yet. Add me to a WhatsApp group and log an expense!" };
+          return { reply: "*Your groups:*\n" + groups.map((g) => `• ${g.name}`).join("\n") };
+        }
+        case "overall":
+          return this.overall(ctx);
+        case "help":
+          return { reply: helpText(ctx.isGroup) };
+        case "none":
+          return intent.reply ? { reply: intent.reply } : {};
+      }
+    } catch (err) {
+      if (err instanceof NameResolutionError && ctx.isGroup) {
+        // Don't dead-end — ask, so the answer can teach us the nickname.
+        const candidates = err.candidates.length
+          ? err.candidates
+          : this.ledger.members(ctx.chatJid).filter((m) => m.jid !== ctx.senderJid);
+        if (candidates.length > 0) {
+          const list = candidates.map((c) => c.name).join(", ");
+          const q = err.candidates.length
+            ? `🤔 "${err.ref}" could be ${list} — which one?`
+            : `🤔 I don't know "${err.ref}" yet — who do you mean? (${list})`;
+          return { reply: q, clarify: { ref: err.ref, candidates } };
+        }
+      }
+      if (err instanceof NameResolutionError) return { reply: `⚠️ ${err.message}` };
+      if (err instanceof Error) return { reply: `⚠️ ${err.message}` };
+      throw err;
+    }
+  }
+
+  /** Resolve which group a DM-issued (or group) intent targets. */
+  private targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
+    if (ctx.isGroup) {
+      return { jid: ctx.chatJid, name: "this group" };
+    }
+    const groups = this.ledger.groupsOf(ctx.senderJid);
+    if (groups.length === 0) throw new Error("I don't see you in any groups yet — add me to one first.");
+    if (groupName) return resolveGroup(groupName, groups);
+    if (groups.length === 1) return groups[0];
+    throw new Error(
+      `Which group? You're in: ${groups.map((g) => g.name).join(", ")}. Say e.g. "balance in ${groups[0].name}".`
+    );
+  }
+
+  private roster(groupJid: string): Member[] {
+    return this.ledger.members(groupJid);
+  }
+
+  /** Nickname-aware person resolution within a group. */
+  private resolve(ref: string, groupJid: string, ctx: ExecContext): string {
+    return resolvePerson(
+      ref,
+      ctx.senderJid,
+      this.roster(groupJid),
+      ctx.mentionedJids,
+      this.ledger.nicknames(groupJid)
+    );
+  }
+
+  private addExpense(intent: AddExpenseIntent, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(intent.groupName, ctx);
+    const members = this.roster(group.jid);
+    const resolve = (ref: string) => this.resolve(ref, group.jid, ctx);
+
+    const payerJid = resolve(intent.payer || "me");
+
+    // Bill photos with item allocations: the LLM read the items; we do the
+    // math. Per-person pre-tax weights → the grand total (incl. taxes) is
+    // distributed proportionally and exactly by weightedShares.
+    if (intent.items?.length) {
+      const amountCents = toCents(intent.amount);
+      // Trust gate: the model reports both line items and the printed subtotal.
+      // If its own numbers disagree, the reading is unreliable — refuse to log.
+      const itemsSumCheck = intent.items.reduce((a, i) => a + toCents(i.amount), 0);
+      if (intent.subtotal) {
+        const subCents = toCents(intent.subtotal);
+        const tolerance = Math.max(500, Math.round(subCents * 0.01)); // ₹5 or 1%
+        if (Math.abs(itemsSumCheck - subCents) > tolerance)
+          throw new Error(
+            `I couldn't read the bill reliably (items I read total ${fmtMoney(itemsSumCheck)} but the printed subtotal is ${fmtMoney(subCents)}). Nothing logged — try a clearer photo, or type it, e.g. "paid ${intent.amount} for dinner, split all".`
+          );
+        // Total triangle: printed subtotal + printed charges must reach the
+        // claimed grand total, or the model misread one of them.
+        if (intent.charges) {
+          const expected = subCents + intent.charges.reduce((a, c) => a + toCents(c), 0);
+          const tTol = Math.max(500, Math.round(amountCents * 0.01));
+          if (Math.abs(expected - amountCents) > tTol)
+            throw new Error(
+              `I couldn't read the bill's total reliably (subtotal ${fmtMoney(subCents)} + charges ${fmtMoney(expected - subCents)} ≠ total ${fmtMoney(amountCents)} I read). Nothing logged — try a clearer photo, or type it manually.`
+            );
+        }
+      }
+      const weights = new Map<string, number>();
+      for (const item of intent.items) {
+        const jids =
+          item.people === "all"
+            ? members.map((m) => m.jid)
+            : [...new Set(item.people.map(resolve))];
+        for (const j of jids) weights.set(j, (weights.get(j) ?? 0) + toCents(item.amount) / jids.length);
+      }
+      const itemsSum = intent.items.reduce((a, i) => a + toCents(i.amount), 0);
+      if (itemsSum > amountCents + 1)
+        throw new Error(
+          `The items I read (${fmtMoney(itemsSum)}) add up to more than the bill total (${fmtMoney(amountCents)}) — I likely misread the photo. Check it, or type the expense manually.`
+        );
+      const parts = [...weights.keys()];
+      const shares = weightedShares(amountCents, parts.map((j) => weights.get(j)!));
+      const rec = this.ledger.addExpense({
+        groupJid: group.jid,
+        payerJid,
+        amountCents,
+        description: intent.description,
+        createdBy: ctx.senderJid,
+        split: { participants: parts, mode: "exact", values: shares },
+      });
+      const perLine = rec.splits
+        .map((s) => `${this.ledger.displayName(s.userJid)} ${fmtMoney(s.shareCents)}`)
+        .join(", ");
+      return {
+        reply:
+          `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+          `↳ ${perLine}\n` +
+          (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
+          `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
+          (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
+        txRef: { kind: "expense", id: rec.id },
+      };
+    }
+
+    // Value-based splits need named people — values aligned to an implicit
+    // "everyone" roster order would assign amounts to the wrong members.
+    if (intent.participants === "all" && intent.splitMode !== "equal" && intent.values?.length)
+      throw new Error(
+        'For exact/share splits, name the people in order, e.g. "900: 500 Ravi, 400 me".'
+      );
+
+    let participants: string[];
+    if (intent.participants === "all") {
+      const excluded = new Set((intent.exclude ?? []).map(resolve));
+      participants = members.map((m) => m.jid).filter((j) => !excluded.has(j));
+    } else {
+      participants = [...new Set(intent.participants.map(resolve))];
+    }
+    if (participants.length === 0) throw new Error("Nobody left to split with!");
+
+    const amountCents = toCents(intent.amount);
+    const values =
+      intent.splitMode === "exact"
+        ? intent.values?.map(toCents)
+        : intent.values;
+
+    const rec = this.ledger.addExpense({
+      groupJid: group.jid,
+      payerJid,
+      amountCents,
+      description: intent.description,
+      createdBy: ctx.senderJid,
+      split: { participants, mode: intent.splitMode, values },
+    });
+
+    const per = rec.splits[0]?.shareCents ?? 0;
+    const uniform = rec.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
+    const names = (jids: string[]) => jids.map((j) => this.ledger.displayName(j)).join(", ");
+    const splitLine = uniform
+      ? `${fmtMoney(Math.round(amountCents / participants.length))}/head × ${participants.length} (${names(participants)})`
+      : rec.splits.map((s) => `${this.ledger.displayName(s.userJid)} ${fmtMoney(s.shareCents)}`).join(", ");
+
+    return {
+      reply:
+        `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+        `↳ ${splitLine}\n` +
+        (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
+        `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
+        (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
+      txRef: { kind: "expense", id: rec.id },
+    };
+  }
+
+  private settle(intent: SettleIntent, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(intent.groupName, ctx);
+    const from = this.resolve(intent.from || "me", group.jid, ctx);
+    const to = this.resolve(intent.to, group.jid, ctx);
+    if (from === to) throw new Error("Can't settle with yourself 🙂");
+    const amountCents = toCents(intent.amount);
+    const id = this.ledger.addSettlement({ groupJid: group.jid, fromJid: from, toJid: to, amountCents, note: intent.note });
+    return {
+      reply:
+        `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
+        (ctx.isGroup ? "" : ` in *${group.name}*`),
+      txRef: { kind: "settlement", id },
+    };
+  }
+
+  private balance(intent: { groupName?: string }, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(intent.groupName, ctx);
+    const balances = this.ledger.balances(group.jid);
+    const nonZero = [...balances.entries()].filter(([, v]) => v !== 0);
+    if (nonZero.length === 0) return { reply: "✨ All settled up — nobody owes anything." };
+    nonZero.sort((a, b) => b[1] - a[1]);
+    const lines = nonZero.map(([jid, v]) =>
+      v > 0
+        ? `🟢 ${this.ledger.displayName(jid)} gets back ${fmtMoney(v)}`
+        : `🔴 ${this.ledger.displayName(jid)} owes ${fmtMoney(v)}`
+    );
+    const plan = this.ledger.settlementPlan(group.jid);
+    const planLines = plan.map(
+      (t) => `   ${this.ledger.displayName(t.from)} → ${this.ledger.displayName(t.to)}: ${fmtMoney(t.amountCents)}`
+    );
+    return {
+      reply:
+        `*Balances — ${group.name}*\n${lines.join("\n")}\n\n*Simplest way to settle:*\n${planLines.join("\n")}`,
+    };
+  }
+
+  private history(limit: number, groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const fmtDate = (ts: number) =>
+      new Date(ts * 1000).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+    // Unified activity feed: expenses AND settlements, newest first.
+    const items = [
+      ...this.ledger.history(group.jid, limit).map((e) => ({
+        at: e.createdAt,
+        line: `💸 ${fmtDate(e.createdAt)} · *${e.description}* ${fmtMoney(e.amountCents)} — paid by ${this.ledger.displayName(e.payerJid)} _(e${e.id})_`,
+      })),
+      ...this.ledger.settlementHistory(group.jid, limit).map((s) => ({
+        at: s.createdAt,
+        line: `🤝 ${fmtDate(s.createdAt)} · ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)} _(s${s.id})_`,
+      })),
+    ]
+      .sort((a, b) => b.at - a.at)
+      .slice(0, limit);
+    if (items.length === 0) return { reply: "No activity yet. Try: \"paid 500 for chai, split all\"" };
+    return { reply: `*Recent activity — ${group.name}*\n${items.map((i) => i.line).join("\n")}` };
+  }
+
+  private undo(groupName: string | undefined, ctx: ExecContext): ExecResult {
+    // "undo" while replying to a specific confirmation targets THAT entry.
+    if (ctx.replyRef) return this.deleteEntry(undefined, groupName, ctx);
+    const group = this.targetGroup(groupName, ctx);
+    const rec = this.ledger.undoLastActivity(group.jid);
+    if (!rec) return { reply: "Nothing to undo." };
+    const what = rec.kind === "settlement" ? "settlement" : "expense";
+    return { reply: `🗑️ Removed last ${what}: ${rec.text} ${fmtMoney(rec.amountCents)}` };
+  }
+
+  /**
+   * Resolve which entry the user means: an explicit ref ("e5", "s3", "#5",
+   * bare id) > the confirmation they replied to > a description match.
+   */
+  private resolveEntry(
+    ref: string | undefined,
+    groupJid: string,
+    ctx: ExecContext
+  ): { kind: "expense" | "settlement"; id: number; amountCents: number; text: string } {
+    const tryGet = (kind: "expense" | "settlement", id: number) => this.ledger.getEntry(kind, id, groupJid);
+    if (ref) {
+      const m = ref.trim().toLowerCase().match(/^#?([es])?\s?(\d+)$/);
+      if (m) {
+        const id = Number(m[2]);
+        const hit = m[1]
+          ? tryGet(m[1] === "e" ? "expense" : "settlement", id)
+          : (tryGet("expense", id) ?? tryGet("settlement", id));
+        if (hit) return hit;
+        throw new Error(`Can't find entry "${ref}" here — say "history" to see refs like e5 / s3.`);
+      }
+      // free-text: match against expense descriptions
+      const matches = this.ledger.findExpensesByDescription(groupJid, ref.trim());
+      if (matches.length === 1) {
+        return this.ledger.getEntry("expense", matches[0].id, groupJid)!;
+      }
+      if (matches.length > 1) {
+        const list = matches
+          .map((e) => `e${e.id} · *${e.description}* ${fmtMoney(e.amountCents)}`)
+          .join("\n");
+        throw new Error(`Which one? Matches:\n${list}\nSay e.g. "delete e${matches[0].id}".`);
+      }
+      throw new Error(`Can't find an entry matching "${ref}" — say "history" to see refs like e5 / s3.`);
+    }
+    if (ctx.replyRef) {
+      const hit = tryGet(ctx.replyRef.kind, ctx.replyRef.id);
+      if (hit) return hit;
+      throw new Error("That entry is already deleted.");
+    }
+    throw new Error(`Which entry? Reply to its confirmation, or say "history" and use its ref (e5 / s3).`);
+  }
+
+  private deleteEntry(ref: string | undefined, groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const entry = this.resolveEntry(ref, group.jid, ctx);
+    this.ledger.deleteEntry(entry.kind, entry.id, group.jid);
+    const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
+    return { reply: `🗑️ Removed ${tag}: ${entry.text} ${fmtMoney(entry.amountCents)}` };
+  }
+
+  private editEntry(intent: EditEntryIntent, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(intent.groupName, ctx);
+    const entry = this.resolveEntry(intent.ref, group.jid, ctx);
+    if (!intent.amount && !intent.description)
+      return { reply: "What should I change it to? e.g. \"it was 200\" or \"description: dinner\"" };
+    this.ledger.editEntry(entry.kind, entry.id, group.jid, {
+      amountCents: intent.amount ? toCents(intent.amount) : undefined,
+      description: intent.description,
+    });
+    const updated = this.ledger.getEntry(entry.kind, entry.id, group.jid)!;
+    const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
+    return {
+      reply: `✏️ Updated ${tag}: ${updated.text} — now ${fmtMoney(updated.amountCents)}`,
+      txRef: { kind: entry.kind, id: entry.id },
+    };
+  }
+
+  private stats(groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const total = this.ledger.totalSpent(group.jid);
+    const n = this.ledger.history(group.jid, 1000).length;
+    return {
+      reply: `*${group.name}* — ${n} expense${n === 1 ? "" : "s"}, ${fmtMoney(total)} total spend.`,
+    };
+  }
+
+  private remind(groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const plan = this.ledger.settlementPlan(group.jid);
+    if (plan.length === 0) return { reply: "✨ All settled — nothing to remind anyone about." };
+    const lines = plan.map(
+      (t) => `• ${this.ledger.displayName(t.from)} → ${this.ledger.displayName(t.to)}: ${fmtMoney(t.amountCents)}`
+    );
+    const text = `🔔 *Gentle reminder — pending dues:*\n${lines.join("\n")}\n_Say "I paid <name> <amount>" once done._`;
+    if (ctx.isGroup) return { reply: text };
+    return { reply: `Posted a reminder in *${group.name}* ✅`, toGroup: { jid: group.jid, text } };
+  }
+
+  private overall(ctx: ExecContext): ExecResult {
+    const positions = this.ledger.overallPosition(ctx.senderJid);
+    if (positions.length === 0) return { reply: "✨ You're all square everywhere." };
+    let net = 0;
+    const lines = positions.map((p) => {
+      net += p.net;
+      return p.net > 0
+        ? `🟢 *${p.group.name}*: you get back ${fmtMoney(p.net)}`
+        : `🔴 *${p.group.name}*: you owe ${fmtMoney(p.net)}`;
+    });
+    const netLine =
+      net === 0
+        ? "Net: even overall."
+        : net > 0
+          ? `Net: *you're owed ${fmtMoney(net)}* overall.`
+          : `Net: *you owe ${fmtMoney(net)}* overall.`;
+    return { reply: `*Your money, everywhere:*\n${lines.join("\n")}\n\n${netLine}` };
+  }
+}
+
+export function helpText(isGroup: boolean): string {
+  const base = `👋 I'm *${config.botName}* — I keep track of who owes what.
+
+${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normally:` : `Just talk to me normally:`}
+• "paid 1200 for dinner, split between me, Ravi and Anu"
+• "add 3000 hotel, split all"
+• "Ravi paid 800 for cabs, everyone except Anu"
+• "I paid Ravi 500" _(records a settlement)_
+• "balance" · "history" · "undo" · "total"
+• "call me <name>" to set your name
+
+Commands work too: /add 500 lunch · /paid Ravi 300 · /balance · /help`;
+  const dm = `
+
+In DM you can also ask:
+• "what do I owe overall?" — across all groups
+• "balance in Goa Trip" · "add 500 chai to Goa Trip, me and Ravi"
+• "remind everyone in Flat 402"`;
+  return isGroup ? base : base + dm;
+}

@@ -1,0 +1,437 @@
+import type Database from "better-sqlite3";
+import { equalShares, weightedShares, simplifyDebts, type Transfer } from "./simplify.js";
+
+export interface SplitSpec {
+  /** JIDs participating in the split. */
+  participants: string[];
+  /** How to divide. */
+  mode: "equal" | "exact" | "shares" | "percent";
+  /** For exact: amounts in cents aligned with participants. For shares/percent: weights. */
+  values?: number[];
+}
+
+export interface ExpenseRecord {
+  id: number;
+  payerJid: string;
+  amountCents: number;
+  description: string;
+  createdAt: number;
+  splits: { userJid: string; shareCents: number }[];
+}
+
+export class Ledger {
+  constructor(private db: Database.Database) {}
+
+  upsertUser(jid: string, pushName?: string) {
+    this.db
+      .prepare(
+        `INSERT INTO users (jid, push_name) VALUES (?, ?)
+         ON CONFLICT(jid) DO UPDATE SET push_name = COALESCE(excluded.push_name, users.push_name)`
+      )
+      .run(jid, pushName ?? null);
+  }
+
+  setAlias(jid: string, alias: string) {
+    this.upsertUser(jid);
+    this.db.prepare(`UPDATE users SET alias = ? WHERE jid = ?`).run(alias, jid);
+  }
+
+  /** Remember that "nickname" means this member in this group (learned from chat). */
+  learnNickname(groupJid: string, nickname: string, userJid: string) {
+    const key = nickname.trim().toLowerCase();
+    if (!key) return;
+    this.db
+      .prepare(
+        `INSERT INTO nicknames (group_jid, nickname, user_jid) VALUES (?, ?, ?)
+         ON CONFLICT(group_jid, nickname) DO UPDATE SET user_jid = excluded.user_jid`
+      )
+      .run(groupJid, key, userJid);
+  }
+
+  nicknames(groupJid: string): { nickname: string; jid: string }[] {
+    return this.db
+      .prepare(`SELECT nickname, user_jid AS jid FROM nicknames WHERE group_jid = ?`)
+      .all(groupJid) as { nickname: string; jid: string }[];
+  }
+
+  upsertGroup(jid: string, name?: string) {
+    this.db
+      .prepare(
+        `INSERT INTO groups (jid, name) VALUES (?, ?)
+         ON CONFLICT(jid) DO UPDATE SET name = COALESCE(excluded.name, groups.name)`
+      )
+      .run(jid, name ?? null);
+  }
+
+  syncMembers(groupJid: string, memberJids: string[]) {
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`UPDATE memberships SET active = 0 WHERE group_jid = ?`).run(groupJid);
+      const stmt = this.db.prepare(
+        `INSERT INTO memberships (group_jid, user_jid, active) VALUES (?, ?, 1)
+         ON CONFLICT(group_jid, user_jid) DO UPDATE SET active = 1`
+      );
+      for (const m of memberJids) {
+        this.upsertUser(m);
+        stmt.run(groupJid, m);
+      }
+    });
+    tx();
+  }
+
+  members(groupJid: string): { jid: string; name: string }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT u.jid, COALESCE(u.alias, u.push_name, u.jid) AS name
+         FROM memberships m JOIN users u ON u.jid = m.user_jid
+         WHERE m.group_jid = ? AND m.active = 1`
+      )
+      .all(groupJid) as { jid: string; name: string }[];
+    return rows;
+  }
+
+  /** Groups a user belongs to (active). */
+  groupsOf(userJid: string): { jid: string; name: string }[] {
+    return this.db
+      .prepare(
+        `SELECT g.jid, COALESCE(g.name, g.jid) AS name
+         FROM memberships m JOIN groups g ON g.jid = m.group_jid
+         WHERE m.user_jid = ? AND m.active = 1`
+      )
+      .all(userJid) as { jid: string; name: string }[];
+  }
+
+  displayName(jid: string): string {
+    const row = this.db
+      .prepare(`SELECT COALESCE(alias, push_name) AS name FROM users WHERE jid = ?`)
+      .get(jid) as { name: string | null } | undefined;
+    return row?.name ?? "+" + jid.split("@")[0].split(":")[0];
+  }
+
+  addExpense(opts: {
+    groupJid: string;
+    payerJid: string;
+    amountCents: number;
+    description: string;
+    createdBy: string;
+    split: SplitSpec;
+  }): ExpenseRecord {
+    const { participants, mode, values } = opts.split;
+    if (participants.length === 0) throw new Error("No participants for split");
+    let shares: number[];
+    switch (mode) {
+      case "equal":
+        shares = equalShares(opts.amountCents, participants.length);
+        break;
+      case "exact": {
+        if (!values || values.length !== participants.length)
+          throw new Error("Exact split needs an amount per participant");
+        const sum = values.reduce((a, b) => a + b, 0);
+        if (sum !== opts.amountCents)
+          throw new Error(
+            `Exact shares sum to ${sum / 100} but the expense is ${opts.amountCents / 100}`
+          );
+        shares = values;
+        break;
+      }
+      case "shares":
+      case "percent":
+        if (!values || values.length !== participants.length)
+          throw new Error("Weighted split needs a weight per participant");
+        shares = weightedShares(opts.amountCents, values);
+        break;
+    }
+    const tx = this.db.transaction(() => {
+      const info = this.db
+        .prepare(
+          `INSERT INTO expenses (group_jid, payer_jid, amount_cents, description, created_by)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(opts.groupJid, opts.payerJid, opts.amountCents, opts.description, opts.createdBy);
+      const id = Number(info.lastInsertRowid);
+      const stmt = this.db.prepare(
+        `INSERT INTO expense_splits (expense_id, user_jid, share_cents) VALUES (?, ?, ?)`
+      );
+      participants.forEach((p, i) => stmt.run(id, p, shares[i]));
+      return id;
+    });
+    const id = tx();
+    return this.getExpense(id)!;
+  }
+
+  getExpense(id: number): ExpenseRecord | undefined {
+    const e = this.db
+      .prepare(
+        `SELECT id, payer_jid, amount_cents, description, created_at
+         FROM expenses WHERE id = ? AND deleted = 0`
+      )
+      .get(id) as
+      | { id: number; payer_jid: string; amount_cents: number; description: string; created_at: number }
+      | undefined;
+    if (!e) return undefined;
+    const splits = this.db
+      .prepare(`SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`)
+      .all(id) as { user_jid: string; share_cents: number }[];
+    return {
+      id: e.id,
+      payerJid: e.payer_jid,
+      amountCents: e.amount_cents,
+      description: e.description,
+      createdAt: e.created_at,
+      splits: splits.map((s) => ({ userJid: s.user_jid, shareCents: s.share_cents })),
+    };
+  }
+
+  /** Soft-delete the most recent expense in a group. Returns it, or undefined. */
+  undoLastExpense(groupJid: string): ExpenseRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id FROM expenses WHERE group_jid = ? AND deleted = 0 ORDER BY id DESC LIMIT 1`
+      )
+      .get(groupJid) as { id: number } | undefined;
+    if (!row) return undefined;
+    const rec = this.getExpense(row.id);
+    this.db.prepare(`UPDATE expenses SET deleted = 1 WHERE id = ?`).run(row.id);
+    return rec;
+  }
+
+  /**
+   * Soft-delete the most recent activity (expense OR settlement, whichever is
+   * newer). Returns a human-readable description of what was removed.
+   */
+  undoLastActivity(
+    groupJid: string
+  ): { kind: "expense" | "settlement"; text: string; amountCents: number } | undefined {
+    const exp = this.db
+      .prepare(
+        `SELECT id, created_at AS at FROM expenses WHERE group_jid = ? AND deleted = 0 ORDER BY id DESC LIMIT 1`
+      )
+      .get(groupJid) as { id: number; at: number } | undefined;
+    const set = this.db
+      .prepare(
+        `SELECT id, created_at AS at FROM settlements WHERE group_jid = ? AND deleted = 0 ORDER BY id DESC LIMIT 1`
+      )
+      .get(groupJid) as { id: number; at: number } | undefined;
+    if (!exp && !set) return undefined;
+    const useSettlement = !!set && (!exp || set.at >= exp.at);
+    if (useSettlement) {
+      const s = this.db
+        .prepare(`SELECT from_jid AS f, to_jid AS t, amount_cents AS a FROM settlements WHERE id = ?`)
+        .get(set!.id) as { f: string; t: string; a: number };
+      this.db.prepare(`UPDATE settlements SET deleted = 1 WHERE id = ?`).run(set!.id);
+      return {
+        kind: "settlement",
+        text: `${this.displayName(s.f)} paid ${this.displayName(s.t)}`,
+        amountCents: s.a,
+      };
+    }
+    const rec = this.undoLastExpense(groupJid)!;
+    return { kind: "expense", text: `*${rec.description}*`, amountCents: rec.amountCents };
+  }
+
+  addSettlement(opts: {
+    groupJid: string;
+    fromJid: string;
+    toJid: string;
+    amountCents: number;
+    note?: string;
+  }): number {
+    const res = this.db
+      .prepare(
+        `INSERT INTO settlements (group_jid, from_jid, to_jid, amount_cents, note)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(opts.groupJid, opts.fromJid, opts.toJid, opts.amountCents, opts.note ?? null);
+    return Number(res.lastInsertRowid);
+  }
+
+  getSettlement(
+    id: number
+  ): { id: number; groupJid: string; fromJid: string; toJid: string; amountCents: number; deleted: number } | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, group_jid AS groupJid, from_jid AS fromJid, to_jid AS toJid,
+                amount_cents AS amountCents, deleted FROM settlements WHERE id = ?`
+      )
+      .get(id) as ReturnType<Ledger["getSettlement"]>;
+  }
+
+  /** A live (non-deleted) entry of either kind, verified to belong to the group. */
+  getEntry(
+    kind: "expense" | "settlement",
+    id: number,
+    groupJid: string
+  ): { kind: "expense" | "settlement"; id: number; amountCents: number; text: string } | undefined {
+    if (kind === "expense") {
+      const e = this.getExpense(id);
+      const row = this.db.prepare(`SELECT group_jid AS g, deleted AS d FROM expenses WHERE id = ?`).get(id) as
+        | { g: string; d: number }
+        | undefined;
+      if (!e || !row || row.g !== groupJid || row.d) return undefined;
+      return {
+        kind,
+        id,
+        amountCents: e.amountCents,
+        text: `*${e.description}* (paid by ${this.displayName(e.payerJid)})`,
+      };
+    }
+    const s = this.getSettlement(id);
+    if (!s || s.groupJid !== groupJid || s.deleted) return undefined;
+    return {
+      kind,
+      id,
+      amountCents: s.amountCents,
+      text: `${this.displayName(s.fromJid)} paid ${this.displayName(s.toJid)}`,
+    };
+  }
+
+  deleteEntry(kind: "expense" | "settlement", id: number, groupJid: string): boolean {
+    if (!this.getEntry(kind, id, groupJid)) return false;
+    const table = kind === "expense" ? "expenses" : "settlements";
+    this.db.prepare(`UPDATE ${table} SET deleted = 1 WHERE id = ?`).run(id);
+    return true;
+  }
+
+  /**
+   * Correct an entry. Expense amount changes rescale every split
+   * proportionally (rounding drift goes to the largest share).
+   */
+  editEntry(
+    kind: "expense" | "settlement",
+    id: number,
+    groupJid: string,
+    changes: { amountCents?: number; description?: string }
+  ): boolean {
+    const entry = this.getEntry(kind, id, groupJid);
+    if (!entry) return false;
+    const tx = this.db.transaction(() => {
+      if (kind === "expense") {
+        if (changes.description)
+          this.db.prepare(`UPDATE expenses SET description = ? WHERE id = ?`).run(changes.description, id);
+        if (changes.amountCents && changes.amountCents !== entry.amountCents) {
+          const splits = this.db
+            .prepare(`SELECT user_jid AS u, share_cents AS c FROM expense_splits WHERE expense_id = ?`)
+            .all(id) as { u: string; c: number }[];
+          const factor = changes.amountCents / entry.amountCents;
+          const scaled = splits.map((s) => ({ u: s.u, c: Math.round(s.c * factor) }));
+          const drift = changes.amountCents - scaled.reduce((a, s) => a + s.c, 0);
+          scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          const upd = this.db.prepare(`UPDATE expense_splits SET share_cents = ? WHERE expense_id = ? AND user_jid = ?`);
+          for (const s of scaled) upd.run(s.c, id, s.u);
+          this.db.prepare(`UPDATE expenses SET amount_cents = ? WHERE id = ?`).run(changes.amountCents, id);
+        }
+      } else {
+        if (changes.amountCents)
+          this.db.prepare(`UPDATE settlements SET amount_cents = ? WHERE id = ?`).run(changes.amountCents, id);
+        if (changes.description)
+          this.db.prepare(`UPDATE settlements SET note = ? WHERE id = ?`).run(changes.description, id);
+      }
+    });
+    tx();
+    return true;
+  }
+
+  /** Map a bot confirmation message to the entry it confirms (survives restarts). */
+  rememberMessageRef(msgId: string, groupJid: string, kind: "expense" | "settlement", txId: number) {
+    this.db
+      .prepare(
+        `INSERT INTO message_refs (msg_id, group_jid, kind, tx_id) VALUES (?, ?, ?, ?)
+         ON CONFLICT(msg_id) DO NOTHING`
+      )
+      .run(msgId, groupJid, kind, txId);
+  }
+
+  lookupMessageRef(msgId: string): { groupJid: string; kind: "expense" | "settlement"; txId: number } | undefined {
+    return this.db
+      .prepare(`SELECT group_jid AS groupJid, kind, tx_id AS txId FROM message_refs WHERE msg_id = ?`)
+      .get(msgId) as ReturnType<Ledger["lookupMessageRef"]>;
+  }
+
+  /** Recent live expenses whose description matches free text (for "delete the dinner one"). */
+  findExpensesByDescription(groupJid: string, q: string): ExpenseRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM expenses WHERE group_jid = ? AND deleted = 0 AND LOWER(description) LIKE ?
+         ORDER BY id DESC LIMIT 5`
+      )
+      .all(groupJid, `%${q.toLowerCase()}%`) as { id: number }[];
+    return rows.map((r) => this.getExpense(r.id)!).filter(Boolean);
+  }
+
+  /** Net balance per member in a group. Positive = is owed. Sums to zero. */
+  balances(groupJid: string): Map<string, number> {
+    const bal = new Map<string, number>();
+    const add = (jid: string, amt: number) => bal.set(jid, (bal.get(jid) ?? 0) + amt);
+    const expenses = this.db
+      .prepare(
+        `SELECT e.id, e.payer_jid, e.amount_cents FROM expenses e
+         WHERE e.group_jid = ? AND e.deleted = 0`
+      )
+      .all(groupJid) as { id: number; payer_jid: string; amount_cents: number }[];
+    const splitStmt = this.db.prepare(
+      `SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`
+    );
+    for (const e of expenses) {
+      add(e.payer_jid, e.amount_cents);
+      const splits = splitStmt.all(e.id) as { user_jid: string; share_cents: number }[];
+      for (const s of splits) add(s.user_jid, -s.share_cents);
+    }
+    const settlements = this.db
+      .prepare(
+        `SELECT from_jid, to_jid, amount_cents FROM settlements
+         WHERE group_jid = ? AND deleted = 0`
+      )
+      .all(groupJid) as { from_jid: string; to_jid: string; amount_cents: number }[];
+    for (const s of settlements) {
+      add(s.from_jid, s.amount_cents);
+      add(s.to_jid, -s.amount_cents);
+    }
+    return bal;
+  }
+
+  settlementPlan(groupJid: string): Transfer[] {
+    return simplifyDebts(this.balances(groupJid));
+  }
+
+  history(groupJid: string, limit = 10): ExpenseRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM expenses WHERE group_jid = ? AND deleted = 0
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(groupJid, limit) as { id: number }[];
+    return rows.map((r) => this.getExpense(r.id)!).filter(Boolean);
+  }
+
+  settlementHistory(
+    groupJid: string,
+    limit = 10
+  ): { id: number; fromJid: string; toJid: string; amountCents: number; note: string | null; createdAt: number }[] {
+    return this.db
+      .prepare(
+        `SELECT id, from_jid AS fromJid, to_jid AS toJid, amount_cents AS amountCents, note, created_at AS createdAt
+         FROM settlements WHERE group_jid = ? AND deleted = 0
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(groupJid, limit) as ReturnType<Ledger["settlementHistory"]>;
+  }
+
+  totalSpent(groupJid: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_cents), 0) AS t FROM expenses
+         WHERE group_jid = ? AND deleted = 0`
+      )
+      .get(groupJid) as { t: number };
+    return row.t;
+  }
+
+  /** Net position of one user across all their groups. */
+  overallPosition(userJid: string): { group: { jid: string; name: string }; net: number }[] {
+    const out: { group: { jid: string; name: string }; net: number }[] = [];
+    for (const g of this.groupsOf(userJid)) {
+      const net = this.balances(g.jid).get(userJid) ?? 0;
+      if (net !== 0) out.push({ group: g, net });
+    }
+    return out;
+  }
+}

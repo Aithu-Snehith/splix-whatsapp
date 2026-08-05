@@ -1,0 +1,71 @@
+import Database from "better-sqlite3";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export function openDb(path: string): Database.Database {
+  mkdirSync(dirname(path), { recursive: true });
+  const db = new Database(path);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      jid TEXT PRIMARY KEY,             -- WhatsApp JID e.g. 9199...@s.whatsapp.net
+      push_name TEXT,                   -- name WhatsApp reports
+      alias TEXT                        -- user-chosen name ("call me Sneh")
+    );
+    CREATE TABLE IF NOT EXISTS groups (
+      jid TEXT PRIMARY KEY,             -- group JID e.g. 1234-5678@g.us
+      name TEXT,
+      currency TEXT DEFAULT '₹',
+      created_at INTEGER DEFAULT (unixepoch())
+    );
+    CREATE TABLE IF NOT EXISTS memberships (
+      group_jid TEXT NOT NULL REFERENCES groups(jid),
+      user_jid TEXT NOT NULL REFERENCES users(jid),
+      active INTEGER DEFAULT 1,
+      PRIMARY KEY (group_jid, user_jid)
+    );
+    CREATE TABLE IF NOT EXISTS message_refs (
+      msg_id TEXT PRIMARY KEY,          -- WhatsApp id of a bot confirmation message
+      group_jid TEXT NOT NULL,
+      kind TEXT NOT NULL,               -- 'expense' | 'settlement'
+      tx_id INTEGER NOT NULL,
+      created_at INTEGER DEFAULT (unixepoch())
+    );
+    CREATE TABLE IF NOT EXISTS nicknames (
+      group_jid TEXT NOT NULL REFERENCES groups(jid),
+      nickname TEXT NOT NULL,           -- normalized lowercase, learned from chat
+      user_jid TEXT NOT NULL REFERENCES users(jid),
+      PRIMARY KEY (group_jid, nickname)
+    );
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_jid TEXT NOT NULL REFERENCES groups(jid),
+      payer_jid TEXT NOT NULL REFERENCES users(jid),
+      amount_cents INTEGER NOT NULL,    -- store money as integer paise/cents
+      description TEXT NOT NULL,
+      created_by TEXT NOT NULL,         -- who logged it
+      created_at INTEGER DEFAULT (unixepoch()),
+      deleted INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS expense_splits (
+      expense_id INTEGER NOT NULL REFERENCES expenses(id),
+      user_jid TEXT NOT NULL REFERENCES users(jid),
+      share_cents INTEGER NOT NULL,
+      PRIMARY KEY (expense_id, user_jid)
+    );
+    CREATE TABLE IF NOT EXISTS settlements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_jid TEXT NOT NULL REFERENCES groups(jid),
+      from_jid TEXT NOT NULL REFERENCES users(jid),
+      to_jid TEXT NOT NULL REFERENCES users(jid),
+      amount_cents INTEGER NOT NULL,
+      note TEXT,
+      created_at INTEGER DEFAULT (unixepoch()),
+      deleted INTEGER DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_expenses_group ON expenses(group_jid, deleted);
+    CREATE INDEX IF NOT EXISTS idx_settlements_group ON settlements(group_jid, deleted);
+  `);
+  return db;
+}

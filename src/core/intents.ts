@@ -1,0 +1,131 @@
+/**
+ * Structured intents. Both the LLM parser and the /command parser
+ * produce these; the service layer executes them. Person references
+ * are raw strings ("me", "Ravi", "@919..." ) resolved later against
+ * the group roster.
+ */
+export type Intent =
+  | AddExpenseIntent
+  | SettleIntent
+  | BalanceIntent
+  | HistoryIntent
+  | UndoIntent
+  | DeleteEntryIntent
+  | EditEntryIntent
+  | RemindIntent
+  | StatsIntent
+  | SetAliasIntent
+  | ListGroupsIntent
+  | OverallIntent
+  | HelpIntent
+  | NoneIntent;
+
+export interface AddExpenseIntent {
+  type: "add_expense";
+  amount: number; // in currency units, e.g. 1200.50
+  description: string;
+  payer: string; // "me" or a name
+  participants: string[] | "all"; // names, or "all" for whole group
+  exclude?: string[]; // used with "all": everyone except these
+  splitMode: "equal" | "exact" | "shares" | "percent";
+  values?: number[]; // aligned with participants for exact/shares/percent
+  /** For DM entry: which group this belongs to, by name. */
+  groupName?: string;
+  /** One-line allocation explanation (bill photos): shown so humans can verify. */
+  breakdown?: string;
+  /**
+   * Bill photos with item rules: the LLM READS line items, the code does the
+   * math. Each entry: an item(-group)'s pre-tax price and who shares it.
+   * Taxes/charges (amount − Σitems) are distributed proportionally in code.
+   */
+  items?: { amount: number; people: string[] | "all" }[];
+  /** Bill photos: the printed pre-tax total. Used to validate the item reading. */
+  subtotal?: number;
+  /** Bill photos: every printed non-item line (taxes, service, round-off; discounts negative). */
+  charges?: number[];
+}
+
+export interface SettleIntent {
+  type: "settle";
+  amount: number;
+  from: string; // "me" or name
+  to: string;
+  note?: string;
+  groupName?: string;
+}
+
+export interface BalanceIntent {
+  type: "balance";
+  groupName?: string;
+}
+
+export interface HistoryIntent {
+  type: "history";
+  limit?: number;
+  groupName?: string;
+}
+
+export interface UndoIntent {
+  type: "undo";
+  groupName?: string;
+}
+
+/**
+ * Delete a specific entry. `ref` is "e5"/"s3"/"#5" or free text matching a
+ * description ("the dinner expense"). When absent, the entry comes from the
+ * reply context (user replied to that entry's confirmation message).
+ */
+export interface DeleteEntryIntent {
+  type: "delete_entry";
+  ref?: string;
+  groupName?: string;
+}
+
+/** Correct a specific entry (same ref rules as delete_entry). */
+export interface EditEntryIntent {
+  type: "edit_entry";
+  ref?: string;
+  /** New total amount in currency units. Expense splits rescale proportionally. */
+  amount?: number;
+  description?: string;
+  groupName?: string;
+}
+
+export interface RemindIntent {
+  type: "remind";
+  groupName?: string;
+}
+
+export interface StatsIntent {
+  type: "stats";
+  groupName?: string;
+}
+
+export interface SetAliasIntent {
+  type: "set_alias";
+  alias: string;
+  /**
+   * Who the alias applies to. Omitted or "me" → the sender renames themselves.
+   * Otherwise a reference to another group member ("Snehith", "@9198...").
+   */
+  target?: string;
+}
+
+export interface ListGroupsIntent {
+  type: "list_groups";
+}
+
+/** DM: net position across all groups. */
+export interface OverallIntent {
+  type: "overall";
+}
+
+export interface HelpIntent {
+  type: "help";
+}
+
+export interface NoneIntent {
+  type: "none";
+  /** Optional reply if the bot was directly addressed but no action matched. */
+  reply?: string;
+}

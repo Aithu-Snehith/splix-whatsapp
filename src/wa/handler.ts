@@ -1,0 +1,342 @@
+import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata } from "@whiskeysockets/baileys";
+import type { ImageInput } from "../ai/parser.js";
+import { Ledger } from "../core/ledger.js";
+import { Service, helpText } from "../core/service.js";
+import { parseCommand } from "../commands.js";
+import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
+import type { Intent } from "../core/intents.js";
+import { resolvePerson, type Member } from "../core/names.js";
+import { canonicalJid, isGroupJid, bareId } from "./jids.js";
+import { config } from "../config.js";
+
+const META_TTL_MS = 10 * 60 * 1000;
+const CLARIFY_TTL_MS = 5 * 60 * 1000;
+
+interface PendingClarify {
+  intent: Intent;
+  ref: string;
+  candidates: Member[];
+  at: number;
+}
+
+export class MessageHandler {
+  private service: Service;
+  private metaCache = new Map<string, { meta: GroupMetadata; at: number }>();
+  /** Unanswered "who did you mean?" questions, keyed by chat|sender. */
+  private pendingClarify = new Map<string, PendingClarify>();
+
+  constructor(
+    private sock: WASocket,
+    private ledger: Ledger
+  ) {
+    this.service = new Service(ledger);
+  }
+
+  /** All JIDs that identify the bot itself (PN + LID forms). */
+  private botIds(): Set<string> {
+    const ids = new Set<string>();
+    const u = this.sock.user;
+    if (u?.id) ids.add(bareId(u.id));
+    if (u?.lid) ids.add(bareId(u.lid));
+    return ids;
+  }
+
+  private async groupMeta(jid: string, force = false): Promise<GroupMetadata> {
+    const hit = this.metaCache.get(jid);
+    if (!force && hit && Date.now() - hit.at < META_TTL_MS) return hit.meta;
+    const meta = await this.sock.groupMetadata(jid);
+    this.metaCache.set(jid, { meta, at: Date.now() });
+    // keep ledger roster in sync
+    this.ledger.upsertGroup(jid, meta.subject);
+    const memberJids: string[] = [];
+    for (const p of meta.participants) {
+      const mJid = canonicalJid(p.phoneNumber, p.id);
+      if (this.botIds().has(bareId(mJid))) continue; // bot isn't a debtor
+      memberJids.push(mJid);
+      this.ledger.upsertUser(mJid, p.notify ?? p.name);
+    }
+    this.ledger.syncMembers(jid, memberJids);
+    return meta;
+  }
+
+  invalidateGroup(jid: string) {
+    this.metaCache.delete(jid);
+  }
+
+  async onMessage(msg: WAMessage): Promise<void> {
+    if (!msg.message || msg.key.fromMe) return;
+    const chatJid = msg.key.remoteJid;
+    if (!chatJid || chatJid === "status@broadcast" || chatJid.endsWith("@newsletter")) return;
+
+    const text = extractText(msg);
+    if (!text) return;
+
+    const isGroup = isGroupJid(chatJid);
+    const senderJid = isGroup
+      ? canonicalJid(msg.key.participantAlt, msg.key.participant)
+      : canonicalJid(msg.key.remoteJidAlt, chatJid);
+    const pushName = msg.pushName ?? undefined;
+    this.ledger.upsertUser(senderJid, pushName);
+
+    if (isGroup) await this.groupMeta(chatJid);
+
+    const ctxInfo =
+      msg.message.extendedTextMessage?.contextInfo ??
+      msg.message.imageMessage?.contextInfo ??
+      undefined;
+    const mentionedJids = (ctxInfo?.mentionedJid ?? []).map((j: string) => canonicalJid(j));
+    const bot = this.botIds();
+    // If this is a reply to one of the bot's own messages, capture that message's
+    // text so the LLM has the conversational context ("idhi tappu" → about what?),
+    // and trace it to the exact ledger entry the replied-to confirmation anchors.
+    const isReplyToBot = !!ctxInfo?.participant && bot.has(bareId(ctxInfo.participant));
+    let quotedFromBot = isReplyToBot
+      ? (ctxInfo?.quotedMessage?.conversation ??
+        ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
+        undefined)
+      : undefined;
+    const replyRef =
+      isReplyToBot && ctxInfo?.stanzaId
+        ? (() => {
+            const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
+            return hit && hit.groupJid === chatJid ? { kind: hit.kind, id: hit.txId } : undefined;
+          })()
+        : undefined;
+    if (replyRef && quotedFromBot) {
+      quotedFromBot += `\n[this message refers to ledger entry ${replyRef.kind === "expense" ? "e" : "s"}${replyRef.id}]`;
+    }
+    const wasAddressed =
+      !isGroup ||
+      (ctxInfo?.mentionedJid ?? []).some((j: string) => bot.has(bareId(j))) ||
+      (ctxInfo?.participant ? bot.has(bareId(ctxInfo.participant)) : false) || // reply to bot
+      new RegExp(`^@?${config.botName}\\b`, "i").test(text.trim());
+
+    const cleanMentions = mentionedJids.filter((j) => !bot.has(bareId(j)));
+    const execCtx = { chatJid, isGroup, senderJid, mentionedJids: cleanMentions, replyRef };
+
+    // Is this an answer to a pending "who did you mean?" question?
+    const pkey = `${chatJid}|${bareId(senderJid)}`;
+    const pending = this.pendingClarify.get(pkey);
+    if (pending && Date.now() - pending.at > CLARIFY_TTL_MS) this.pendingClarify.delete(pkey);
+    else if (pending) {
+      let answeredJid: string | undefined;
+      try {
+        answeredJid = resolvePerson(text.trim(), senderJid, pending.candidates, cleanMentions);
+      } catch {
+        /* not an answer — treat as a normal message below */
+      }
+      if (answeredJid) {
+        this.pendingClarify.delete(pkey);
+        // Learn the nickname from this exchange, then finish the original request.
+        this.ledger.learnNickname(chatJid, pending.ref, answeredJid);
+        const result = await this.service.execute(pending.intent, execCtx);
+        const learned = `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}.`;
+        const sent = await this.send(chatJid, result.reply ? `${learned}\n${result.reply}` : learned, msg);
+        if (result.txRef && sent?.key?.id) {
+          this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
+        }
+        return;
+      }
+    }
+
+    // Mention-only mode (default): in groups, act only when explicitly addressed —
+    // @mention, reply to the bot, or starting with its name. Deterministic, no guessing.
+    if (isGroup && !wasAddressed && !config.autoCapture) return;
+
+    // Bill photos: an image sent with an addressing caption, or an addressing
+    // reply to an earlier image. Downloaded only when addressed (cost control).
+    let image: ImageInput | undefined;
+    if (wasAddressed) image = await this.downloadImage(msg, ctxInfo, chatJid);
+
+    // 👀 as soon as we hand the message to the LLM, so the sender knows it was picked up.
+    let reacted = false;
+    const intent = await this.parse(text, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot }, image, async () => {
+      if (isGroup) {
+        reacted = true;
+        await this.react(msg, "👀");
+      }
+    });
+    if (process.env.SPLIX_DEBUG) {
+      const roster = isGroup ? this.ledger.members(chatJid).map((m) => m.name) : [];
+      console.log(
+        `[debug] text=${JSON.stringify(text)} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
+      );
+    }
+    if (!intent || intent.type === "none") {
+      if (wasAddressed) {
+        // Addressed directly → never go silent.
+        if (reacted) await this.react(msg, "");
+        const fallback =
+          (intent?.type === "none" && intent.reply) ||
+          `🤷 Not sure what you meant — say "help" to see what I can do.`;
+        await this.send(chatJid, fallback, msg);
+      } else if (reacted) {
+        // Considered it, decided it's not for me: leave a subtle trace instead of silence.
+        await this.react(msg, "🤷");
+      }
+      return;
+    }
+
+    const result = await this.service.execute(intent, execCtx);
+    if (reacted) await this.react(msg, result.clarify ? "🤔" : "✅");
+    if (result.clarify && isGroup) {
+      this.pendingClarify.set(pkey, {
+        intent,
+        ref: result.clarify.ref,
+        candidates: result.clarify.candidates,
+        at: Date.now(),
+      });
+    }
+    if (result.reply) {
+      const sent = await this.send(chatJid, result.reply, msg);
+      // Anchor the confirmation to its ledger entry so future replies to it
+      // target exactly that entry.
+      if (result.txRef && sent?.key?.id) {
+        this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
+      }
+    }
+    if (result.toGroup) await this.send(result.toGroup.jid, result.toGroup.text);
+  }
+
+  private async parse(
+    text: string,
+    ctx: {
+      chatJid: string;
+      isGroup: boolean;
+      senderJid: string;
+      wasAddressed: boolean;
+      quotedFromBot?: string;
+    },
+    image?: ImageInput,
+    onLlmStart?: () => Promise<void>
+  ): Promise<Intent | null> {
+    const stripped = ctx.wasAddressed
+      ? text.trim().replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "")
+      : text.trim();
+
+    // Text-only shortcuts don't apply when a photo is attached — the image is
+    // the payload and only the LLM can read it.
+    if (!image) {
+      // 1. Deterministic commands always win
+      const cmd = parseCommand(stripped);
+      if (cmd) return cmd;
+
+      // 2. Trivial keywords, no LLM needed
+      const lower = stripped.toLowerCase().replace(/[?!. ]+$/g, "");
+      const quick: Record<string, Intent> = {
+        undo: { type: "undo" },
+        balance: { type: "balance" },
+        balances: { type: "balance" },
+        hisab: { type: "balance" },
+        hisaab: { type: "balance" },
+        history: { type: "history" },
+        expenses: { type: "history" },
+        help: { type: "help" },
+        total: { type: "stats" },
+        stats: { type: "stats" },
+      };
+      if (quick[lower]) return quick[lower];
+
+      // 3. LLM parsing, gated by a cheap relevance filter in groups
+      if (ctx.isGroup && !looksRelevant(stripped, ctx.wasAddressed)) return null;
+    }
+    if (!aiAvailable()) {
+      // No API key: only react when clearly addressed
+      return ctx.wasAddressed
+        ? { type: "none", reply: "I couldn't parse that. Try /help for the command syntax." }
+        : null;
+    }
+
+    const members = ctx.isGroup ? this.ledger.members(ctx.chatJid) : [];
+    const groups = ctx.isGroup ? [] : this.ledger.groupsOf(ctx.senderJid);
+    // Include learned nicknames so the LLM recognizes them instantly.
+    const nicksByJid = new Map<string, string[]>();
+    if (ctx.isGroup) {
+      for (const n of this.ledger.nicknames(ctx.chatJid)) {
+        nicksByJid.set(n.jid, [...(nicksByJid.get(n.jid) ?? []), n.nickname]);
+      }
+    }
+    await onLlmStart?.();
+    return parseWithAI(
+      stripped,
+      {
+        isGroup: ctx.isGroup,
+        senderName: this.ledger.displayName(ctx.senderJid),
+        memberNames: members.map((m) => {
+          const aka = nicksByJid.get(m.jid);
+          return aka?.length ? `${m.name} (aka ${aka.join(", ")})` : m.name;
+        }),
+        quotedFromBot: ctx.quotedFromBot,
+        groupNames: groups.map((g) => g.name),
+        wasAddressed: ctx.wasAddressed,
+      },
+      image
+    );
+  }
+
+  /** Fetch the photo attached to this message, or the one it replies to. */
+  private async downloadImage(
+    msg: WAMessage,
+    ctxInfo: { quotedMessage?: WAMessage["message"]; stanzaId?: string | null; participant?: string | null } | undefined,
+    chatJid: string
+  ): Promise<ImageInput | undefined> {
+    try {
+      const direct =
+        msg.message?.imageMessage ?? msg.message?.ephemeralMessage?.message?.imageMessage;
+      if (direct) {
+        const buf = (await downloadMediaMessage(msg, "buffer", {})) as Buffer;
+        return { base64: buf.toString("base64"), mime: direct.mimetype ?? "image/jpeg" };
+      }
+      const quotedImg = ctxInfo?.quotedMessage?.imageMessage;
+      if (quotedImg && ctxInfo?.stanzaId) {
+        const wrapped = {
+          key: {
+            remoteJid: chatJid,
+            id: ctxInfo.stanzaId,
+            fromMe: false,
+            participant: ctxInfo.participant ?? undefined,
+          },
+          message: ctxInfo.quotedMessage,
+        } as WAMessage;
+        const buf = (await downloadMediaMessage(wrapped, "buffer", {})) as Buffer;
+        return { base64: buf.toString("base64"), mime: quotedImg.mimetype ?? "image/jpeg" };
+      }
+    } catch (err) {
+      console.error("image download failed:", err);
+    }
+    return undefined;
+  }
+
+  private async send(jid: string, text: string, quoted?: WAMessage) {
+    return this.sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
+  }
+
+  /** React to a message (empty string removes the reaction). Best-effort. */
+  private async react(msg: WAMessage, emoji: string) {
+    try {
+      await this.sock.sendMessage(msg.key.remoteJid!, { react: { text: emoji, key: msg.key } });
+    } catch {
+      /* reactions are cosmetic — never fail the flow over one */
+    }
+  }
+
+  /** Greet when the bot is added to a group. */
+  async onAddedToGroup(jid: string) {
+    await this.groupMeta(jid, true);
+    await this.send(jid, helpText(true));
+  }
+}
+
+function extractText(msg: WAMessage): string | undefined {
+  const m = msg.message;
+  if (!m) return undefined;
+  return (
+    m.conversation ??
+    m.extendedTextMessage?.text ??
+    m.imageMessage?.caption ??
+    m.videoMessage?.caption ??
+    m.ephemeralMessage?.message?.conversation ??
+    m.ephemeralMessage?.message?.extendedTextMessage?.text ??
+    undefined
+  );
+}
