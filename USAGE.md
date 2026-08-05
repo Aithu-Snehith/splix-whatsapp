@@ -64,6 +64,12 @@ Use whatever you call people — short forms and nicknames are fine.
 > Optional: set `SPLIX_AUTO_CAPTURE=1` in `.env` to also watch un-mentioned
 > messages for expenses (the old behavior — convenient but less predictable).
 
+## Web ledger 📊
+
+Say `dashboard` (or `web ledger`) — the bot shares a **read-only live web page**
+for the group: balances, settle plan, full activity. Anyone with the link can
+view it; say `new link` to invalidate a leaked link. All edits still happen in chat.
+
 ## Other things it understands
 
 `history` · `undo` (removes the last expense) · `total` / `stats` · `help`
