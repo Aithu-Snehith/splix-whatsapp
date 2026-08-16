@@ -3,25 +3,66 @@
 Production runs on `root@your-server` (Ubuntu 24.04) as a systemd service,
 with a dedicated WhatsApp number linked to it.
 
+> ⚠️ **This is real production.** Real people in real WhatsApp groups settle
+> real money against this ledger. There is no staging environment. Never write
+> to `data/splix.db` by hand, and treat a restart as a user-visible event.
+
 ## Layout on the server
 
 | What | Where |
 |---|---|
-| App code + build | `/opt/splix` |
+| App code + build | `/opt/splix` — a **git checkout** tracking `origin/main` |
 | Config (API keys, provider) | `/opt/splix/.env` (mode 600, never in git) |
 | WhatsApp session + SQLite ledger | `/opt/splix/data/` — **back this up and you back up everything** |
 | Service unit | `/etc/systemd/system/splix.service` |
+| Last-deployed commit (for rollback) | `/opt/splix/.deploy/prev-commit` |
 
 ## Deploying changes
 
+Deployment is **pull-based**: the server fetches from GitHub. Pushing is
+therefore a required step, not a convention — code that isn't on GitHub
+cannot reach production.
+
 ```bash
 git add -A && git commit -m "..." && git push   # GitHub = source of truth
-./deploy.sh                                     # tests → rsync → build → restart
+./deploy.sh                                     # pull → build → test → restart → health-check
 ```
 
-`deploy.sh` is push-based (rsync from your machine) because the GitHub repo is
-private and the server has no repo credentials. It refuses to deploy if local
-tests fail, and shows service status + last log lines when done.
+`./deploy.sh` works **from the server or from your laptop** — run anywhere that
+isn't the deploy host and it ssh's in and deploys there.
+
+| Command | What it does |
+|---|---|
+| `./deploy.sh` | Full deploy with a health check |
+| `./deploy.sh --dry-run` | Pull, build, test — but **never restart**. Safe anytime |
+| `./deploy.sh --rollback` | Return to the previously deployed commit |
+| `./deploy.sh --status` | What's deployed, and how far behind `origin/main` |
+
+Safety properties worth knowing:
+
+- **Nothing restarts until `npm run build` and the full test suite both pass.**
+  A failing test leaves the running service completely untouched.
+- It refuses to deploy a **dirty working tree** or a branch that has **diverged**
+  from GitHub (`--ff-only`), so prod always matches a real commit.
+- The health check waits for the process to stay up *and* for the WhatsApp
+  session to log `Connected as` — "active" alone can hide a fast crash-loop.
+- `npm ci` only runs when `package-lock.json` actually changed.
+
+### If a deploy goes bad
+
+```bash
+cd /opt/splix && ./deploy.sh --rollback
+```
+
+That checks out the last commit that actually served traffic, rebuilds, and
+restarts. It leaves you on a **detached HEAD** on purpose — fix `main` on
+GitHub, then run `./deploy.sh` to resume normal service.
+
+> **Historical note.** `deploy.sh` used to be push-based (`rsync --delete` from
+> a laptop). It had no link to git at all, so on 2026-08-10 four days of work
+> was rsynced into production and never committed — GitHub sat stale while real
+> users hit code that existed nowhere in version control. The pull-based design
+> makes that failure structurally impossible.
 
 ## Operating it
 
