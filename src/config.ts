@@ -25,7 +25,10 @@ const provider = resolveProvider();
 /** Sensible per-provider default model when SPLIX_MODEL is not set. */
 const defaultModel: Record<Provider, string> = {
   anthropic: "claude-haiku-4-5",
-  openai: "gpt-4o-mini",
+  // 4o-mini was measurably too weak for the agent loop (refusals, payer
+  // mix-ups in prod logs). Full 4.1: strongest tool-following at chat
+  // prices the user accepted; SPLIX_MODEL overrides.
+  openai: "gpt-4.1",
   none: "",
 };
 
@@ -40,11 +43,11 @@ export const config = {
   model: process.env.SPLIX_MODEL ?? defaultModel[provider],
   /**
    * Model for bill-photo reading. Real receipts need a stronger eye than chat
-   * parsing: default gpt-4o on OpenAI (only image messages pay for it).
+   * parsing: default gpt-4.1 on OpenAI (only image messages pay for it).
    */
   visionModel:
     process.env.SPLIX_VISION_MODEL ??
-    (provider === "openai" ? "gpt-4o" : (process.env.SPLIX_MODEL ?? defaultModel[provider])),
+    (provider === "openai" ? "gpt-4.1" : (process.env.SPLIX_MODEL ?? defaultModel[provider])),
   /** Where the SQLite DB lives. */
   dbPath: process.env.SPLIX_DB ?? "./data/splix.db",
   /** Where the WhatsApp auth session lives (never commit this). */
@@ -59,6 +62,16 @@ export const config = {
    * replied to, or called by name — simple and deterministic.
    */
   autoCapture: process.env.SPLIX_AUTO_CAPTURE === "1",
+  /**
+   * Agentic tool-use loop instead of the single-shot intent parser. Handles
+   * multi-action messages and grounds answers in ledger data. Off by default
+   * until it has soaked in prod (Phase 4 removes the flag).
+   */
+  agentEnabled: process.env.SPLIX_AGENT === "1",
+  /** Max model⇄tools iterations per message before the loop bails out. */
+  agentMaxIter: Number(process.env.SPLIX_AGENT_MAX_ITER ?? 8),
+  /** Amounts above this require an explicit user confirmation before writing. */
+  maxAmount: Number(process.env.SPLIX_MAX_AMOUNT ?? 100000),
   /** Port for the read-only web ledger. 0 disables it. */
   webPort: Number(process.env.SPLIX_WEB_PORT ?? 8080),
   /** Public base URL used when sharing web-ledger links. */

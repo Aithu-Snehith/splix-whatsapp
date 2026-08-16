@@ -1,9 +1,11 @@
 import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata } from "@whiskeysockets/baileys";
 import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
-import { Service, helpText } from "../core/service.js";
+import { Service, helpText, type ExecContext } from "../core/service.js";
 import { parseCommand } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
+import { runAgent, type AgentResult } from "../ai/agent.js";
+import { makeAdapter } from "../ai/provider.js";
 import type { Intent } from "../core/intents.js";
 import { resolvePerson, type Member } from "../core/names.js";
 import { canonicalJid, isGroupJid, bareId } from "./jids.js";
@@ -11,6 +13,11 @@ import { config } from "../config.js";
 
 const META_TTL_MS = 10 * 60 * 1000;
 const CLARIFY_TTL_MS = 5 * 60 * 1000;
+const CONFIRM_TTL_MS = 2 * 60 * 1000;
+/** Conversation ring buffer: how much recent chat the LLM sees. */
+const CHAT_MAX_ENTRIES = 12;
+const CHAT_TTL_MS = 30 * 60 * 1000;
+const CHAT_ENTRY_CHARS = 300;
 
 interface PendingClarify {
   intent: Intent;
@@ -24,6 +31,14 @@ export class MessageHandler {
   private metaCache = new Map<string, { meta: GroupMetadata; at: number }>();
   /** Unanswered "who did you mean?" questions, keyed by chat|sender. */
   private pendingClarify = new Map<string, PendingClarify>();
+  /** Big-amount writes awaiting an explicit "yes", keyed by chat|sender. */
+  private pendingConfirm = new Map<string, { intent: Intent; at: number }>();
+  /** Recent user/bot exchanges per chat, rendered into the agent's prompt. */
+  private recentChat = new Map<string, { who: string; text: string; at: number }[]>();
+  /** LLM backend for the agent loop (null when no API key is configured). */
+  private adapter = makeAdapter();
+  /** Per-chat serialization: a chat's messages are handled strictly in order. */
+  private chatQueues = new Map<string, Promise<void>>();
 
   constructor(
     private sock: WASocket,
@@ -80,7 +95,24 @@ export class MessageHandler {
     this.metaCache.delete(jid);
   }
 
+  /**
+   * Queue per chat: two quick messages in one group must not interleave
+   * (the agent loop reads and writes the ledger mid-flight). Different chats
+   * still run concurrently.
+   */
   async onMessage(msg: WAMessage): Promise<void> {
+    const key = msg.key.remoteJid ?? "global";
+    const prev = this.chatQueues.get(key) ?? Promise.resolve();
+    const run = prev.then(
+      () => this.handleMessage(msg),
+      () => this.handleMessage(msg)
+    );
+    // The stored tail must never reject, or the whole queue would stick.
+    this.chatQueues.set(key, run.then(() => undefined, () => undefined));
+    return run;
+  }
+
+  private async handleMessage(msg: WAMessage): Promise<void> {
     if (!msg.message || msg.key.fromMe) return;
     const chatJid = msg.key.remoteJid;
     if (!chatJid || chatJid === "status@broadcast" || chatJid.endsWith("@newsletter")) return;
@@ -167,16 +199,50 @@ export class MessageHandler {
       }
       if (answeredJid) {
         this.pendingClarify.delete(pkey);
-        // Learn the nickname from this exchange, then finish the original request.
-        this.ledger.learnNickname(chatJid, pending.ref, answeredJid);
+        // Learn the nickname from this exchange (group-scoped — nicknames live
+        // per group, so a DM clarify skips learning), then finish the request.
+        let learned: string | undefined;
+        if (isGroup) {
+          try {
+            this.ledger.learnNickname(chatJid, pending.ref, answeredJid);
+            learned = `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}.`;
+          } catch (err) {
+            console.error("learnNickname failed:", err);
+          }
+        }
         const result = await this.service.execute(pending.intent, execCtx);
-        const learned = `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}.`;
-        const sent = await this.send(chatJid, result.reply ? `${learned}\n${result.reply}` : learned, msg);
+        const text = [learned, result.reply].filter(Boolean).join("\n") || `👍 Got it.`;
+        const sent = await this.send(chatJid, text, msg);
         if (result.txRef && sent?.key?.id) {
           this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
         }
         return;
       }
+    }
+
+    // Is this the yes/no to a pending "big amount — sure?" question?
+    const confirmPending = this.pendingConfirm.get(pkey);
+    if (confirmPending && Date.now() - confirmPending.at > CONFIRM_TTL_MS) this.pendingConfirm.delete(pkey);
+    else if (confirmPending) {
+      const answer = cleanText.trim().toLowerCase();
+      if (/^(yes|yeah|yep|yup|y|ok|okay|haan|ha|confirm|sure|go ahead|do it)[.! ]*$/.test(answer)) {
+        this.pendingConfirm.delete(pkey);
+        const result = await this.service.execute(confirmPending.intent, execCtx);
+        if (result.reply) {
+          const sent = await this.send(chatJid, result.reply, msg);
+          if (result.txRef && sent?.key?.id) {
+            this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
+          }
+        }
+        return;
+      }
+      if (/^(no|nah|nope|cancel|nahi|drop it)[.! ]*$/.test(answer)) {
+        this.pendingConfirm.delete(pkey);
+        await this.send(chatJid, "👍 Dropped — nothing recorded.", msg);
+        return;
+      }
+      // They moved on to something else — forget the pending write.
+      this.pendingConfirm.delete(pkey);
     }
 
     // Mention-only mode (default): in groups, act only when explicitly addressed —
@@ -188,9 +254,14 @@ export class MessageHandler {
     let image: ImageInput | undefined;
     if (wasAddressed) image = await this.downloadImage(msg, ctxInfo, chatJid);
 
+    // Snapshot recent chat BEFORE recording this message, so the prompt's
+    // history block excludes the message being handled.
+    const recentChat = this.renderRecentChat(chatJid);
+    this.recordChat(chatJid, this.ledger.displayName(senderJid), cleanText);
+
     // 👀 as soon as we hand the message to the LLM, so the sender knows it was picked up.
     let reacted = false;
-    const intent = await this.parse(cleanText, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot }, image, async () => {
+    const parsed = await this.parse(cleanText, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot, recentChat, execCtx }, image, async () => {
       if (isGroup) {
         reacted = true;
         await this.react(msg, "👀");
@@ -199,9 +270,45 @@ export class MessageHandler {
     if (process.env.SPLIX_DEBUG) {
       const roster = isGroup ? this.ledger.members(chatJid).map((m) => m.name) : [];
       console.log(
-        `[debug] from=${this.ledger.displayName(senderJid)} ${isGroup ? "group" : "DM"} text=${JSON.stringify(text)}${cleanText !== text.trim() ? ` clean=${JSON.stringify(cleanText)}` : ""} addressed=${wasAddressed} intent=${JSON.stringify(intent)} members=${JSON.stringify(roster)}`
+        `[debug] from=${this.ledger.displayName(senderJid)} ${isGroup ? "group" : "DM"} text=${JSON.stringify(text)}${cleanText !== text.trim() ? ` clean=${JSON.stringify(cleanText)}` : ""} addressed=${wasAddressed} ${"agent" in parsed ? `agent=${JSON.stringify(parsed.agent && { reply: parsed.agent.reply?.slice(0, 200), clarify: parsed.agent.clarify?.ref })}` : `intent=${JSON.stringify(parsed.intent)}`} members=${JSON.stringify(roster)}`
       );
     }
+
+    // Agent path: the loop already executed everything; just deliver the outcome.
+    if ("agent" in parsed) {
+      const a = parsed.agent;
+      if (!a || (!a.reply && !a.clarify)) {
+        if (wasAddressed) {
+          if (reacted) await this.react(msg, "");
+          await this.send(chatJid, `🤷 Not sure what you meant — say "help" to see what I can do.`, msg);
+        } else if (reacted) {
+          await this.react(msg, "🤷");
+        }
+        return;
+      }
+      if (reacted) await this.react(msg, a.clarify || a.needsConfirm ? "🤔" : "✅");
+      if (a.clarify) {
+        this.pendingClarify.set(pkey, {
+          intent: a.clarify.intent,
+          ref: a.clarify.ref,
+          candidates: a.clarify.candidates,
+          at: Date.now(),
+        });
+      }
+      if (a.needsConfirm) {
+        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now() });
+      }
+      if (a.reply) {
+        const sent = await this.send(chatJid, a.reply, msg);
+        if (a.txRef && sent?.key?.id) {
+          this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
+        }
+      }
+      if (a.toGroup) await this.send(a.toGroup.jid, a.toGroup.text);
+      return;
+    }
+
+    const intent = parsed.intent;
     if (!intent || intent.type === "none") {
       if (wasAddressed) {
         // Addressed directly → never go silent.
@@ -222,7 +329,7 @@ export class MessageHandler {
       console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
     }
     if (reacted) await this.react(msg, result.clarify ? "🤔" : "✅");
-    if (result.clarify && isGroup) {
+    if (result.clarify) {
       this.pendingClarify.set(pkey, {
         intent,
         ref: result.clarify.ref,
@@ -249,10 +356,12 @@ export class MessageHandler {
       senderJid: string;
       wasAddressed: boolean;
       quotedFromBot?: string;
+      recentChat?: string;
+      execCtx: ExecContext;
     },
     image?: ImageInput,
     onLlmStart?: () => Promise<void>
-  ): Promise<Intent | null> {
+  ): Promise<{ intent?: Intent | null; agent?: AgentResult | null }> {
     const stripped = ctx.wasAddressed
       ? text.trim().replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "").trim()
       : text.trim();
@@ -262,7 +371,7 @@ export class MessageHandler {
     if (!image) {
       // 1. Deterministic commands always win
       const cmd = parseCommand(stripped);
-      if (cmd) return cmd;
+      if (cmd) return { intent: cmd };
 
       // 2. Trivial keywords, no LLM needed
       const lower = stripped.toLowerCase().replace(/[?!. ]+$/g, "");
@@ -280,16 +389,18 @@ export class MessageHandler {
         dashboard: { type: "web_ledger" },
         ledger: { type: "web_ledger" },
       };
-      if (quick[lower]) return quick[lower];
+      if (quick[lower]) return { intent: quick[lower] };
 
       // 3. LLM parsing, gated by a cheap relevance filter in groups
-      if (ctx.isGroup && !looksRelevant(stripped, ctx.wasAddressed)) return null;
+      if (ctx.isGroup && !looksRelevant(stripped, ctx.wasAddressed)) return { intent: null };
     }
     if (!aiAvailable()) {
       // No API key: only react when clearly addressed
-      return ctx.wasAddressed
-        ? { type: "none", reply: "I couldn't parse that. Try /help for the command syntax." }
-        : null;
+      return {
+        intent: ctx.wasAddressed
+          ? { type: "none", reply: "I couldn't parse that. Try /help for the command syntax." }
+          : null,
+      };
     }
 
     const groups = ctx.isGroup ? [] : this.ledger.groupsOf(ctx.senderJid);
@@ -306,21 +417,28 @@ export class MessageHandler {
       }
     }
     await onLlmStart?.();
-    return parseWithAI(
-      stripped,
-      {
-        isGroup: ctx.isGroup,
-        senderName: this.ledger.displayName(ctx.senderJid),
-        memberNames: members.map((m) => {
-          const aka = nicksByJid.get(m.jid);
-          return aka?.length ? `${m.name} (aka ${aka.join(", ")})` : m.name;
-        }),
-        quotedFromBot: ctx.quotedFromBot,
-        groupNames: groups.map((g) => g.name),
-        wasAddressed: ctx.wasAddressed,
-      },
-      image
-    );
+    const promptCtx = {
+      isGroup: ctx.isGroup,
+      senderName: this.ledger.displayName(ctx.senderJid),
+      memberNames: members.map((m) => {
+        const aka = nicksByJid.get(m.jid);
+        return aka?.length ? `${m.name} (aka ${aka.join(", ")})` : m.name;
+      }),
+      quotedFromBot: ctx.quotedFromBot,
+      groupNames: groups.map((g) => g.name),
+      wasAddressed: ctx.wasAddressed,
+      recentChat: ctx.recentChat,
+    };
+    if (config.agentEnabled && this.adapter) {
+      return {
+        agent: await runAgent(stripped, promptCtx, ctx.execCtx, {
+          adapter: this.adapter,
+          service: this.service,
+          ledger: this.ledger,
+        }, image),
+      };
+    }
+    return { intent: await parseWithAI(stripped, promptCtx, image) };
   }
 
   /** Fetch the photo attached to this message, or the one it replies to. */
@@ -357,7 +475,23 @@ export class MessageHandler {
   }
 
   private async send(jid: string, text: string, quoted?: WAMessage) {
+    this.recordChat(jid, config.botName, text);
     return this.sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
+  }
+
+  private recordChat(chatJid: string, who: string, text: string) {
+    const arr = this.recentChat.get(chatJid) ?? [];
+    arr.push({ who, text: text.slice(0, CHAT_ENTRY_CHARS), at: Date.now() });
+    while (arr.length > CHAT_MAX_ENTRIES) arr.shift();
+    this.recentChat.set(chatJid, arr);
+  }
+
+  /** Recent exchanges as a plain transcript block for the agent prompt. */
+  private renderRecentChat(chatJid: string): string | undefined {
+    const cutoff = Date.now() - CHAT_TTL_MS;
+    const arr = (this.recentChat.get(chatJid) ?? []).filter((e) => e.at >= cutoff);
+    if (arr.length === 0) return undefined;
+    return arr.map((e) => `[${e.who}]: ${e.text}`).join("\n");
   }
 
   /** React to a message (empty string removes the reaction). Best-effort. */

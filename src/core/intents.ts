@@ -7,6 +7,7 @@
 export type Intent =
   | AddExpenseIntent
   | SettleIntent
+  | SettleAllIntent
   | BalanceIntent
   | HistoryIntent
   | UndoIntent
@@ -52,6 +53,15 @@ export interface SettleIntent {
   from: string; // "me" or name
   to: string;
   note?: string;
+  groupName?: string;
+}
+
+/**
+ * Clear ALL outstanding debts at once. Amounts come from the ledger's
+ * settlement plan computed in code — never from the model (no hallucinations).
+ */
+export interface SettleAllIntent {
+  type: "settle_all";
   groupName?: string;
 }
 

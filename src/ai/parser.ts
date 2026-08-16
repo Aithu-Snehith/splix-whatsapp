@@ -221,6 +221,8 @@ export interface ParseContext {
   wasAddressed: boolean;
   /** If the sender is replying to a bot message, that message's text. */
   quotedFromBot?: string;
+  /** Recent chat transcript block (agent loop only) so follow-ups have context. */
+  recentChat?: string;
 }
 
 /** A photo attached to (or quoted by) the message, e.g. a bill/receipt. */
@@ -244,6 +246,27 @@ export async function parseWithAI(
   }
 }
 
+// Surfaced (when addressed) instead of a silent 🤷 whenever the model's reply
+// was cut off or unparseable — the user should know it wasn't understood *why*.
+const TRUNCATED_REPLY =
+  "😵 That was a lot at once and my reply got cut off — try splitting it into smaller messages.";
+
+function logCall(
+  provider: string,
+  model: string,
+  stop: string | null | undefined,
+  inTok: number | undefined,
+  outTok: number | undefined,
+  ms: number,
+  rawInput: unknown
+) {
+  if (!process.env.SPLIX_DEBUG) return;
+  const raw = rawInput ? JSON.stringify(rawInput).slice(0, 600) : "null";
+  console.log(
+    `[ai] provider=${provider} model=${model} stop=${stop} in_tok=${inTok} out_tok=${outTok} ms=${ms} raw=${raw}`
+  );
+}
+
 async function parseWithAnthropic(
   client: Anthropic,
   text: string,
@@ -257,9 +280,11 @@ async function parseWithAnthropic(
       source: { type: "base64", media_type: image.mime as "image/jpeg", data: image.base64 },
     });
   content.push({ type: "text", text: text || "(no caption)" });
+  const model = image ? config.visionModel : config.model;
+  const t0 = Date.now();
   const res = await client.messages.create({
-    model: image ? config.visionModel : config.model,
-    max_tokens: image ? 800 : 500,
+    model,
+    max_tokens: image ? 1500 : 1024,
     temperature: 0, // extraction task — determinism over creativity
     system: systemPrompt(ctx) + (image ? BILL_RULES : ""),
     tools: [ANTHROPIC_TOOL],
@@ -267,6 +292,13 @@ async function parseWithAnthropic(
     messages: [{ role: "user", content }],
   });
   const toolUse = res.content.find((b) => b.type === "tool_use");
+  const rawInput = toolUse?.type === "tool_use" ? toolUse.input : null;
+  logCall("anthropic", model, res.stop_reason, res.usage?.input_tokens, res.usage?.output_tokens, Date.now() - t0, rawInput);
+  if (res.stop_reason === "max_tokens") {
+    // Truncated tool input is garbage — never trust or silently drop it.
+    console.error(`[ai] TRUNCATED at max_tokens (out=${res.usage?.output_tokens})`);
+    return { type: "none", reply: TRUNCATED_REPLY };
+  }
   if (!toolUse || toolUse.type !== "tool_use") return { type: "none" };
   return normalizeIntent(toolUse.input as Record<string, unknown>);
 }
@@ -284,10 +316,14 @@ async function parseWithOpenAI(
       image_url: { url: `data:${image.mime};base64,${image.base64}` },
     });
   userContent.push({ type: "text", text: text || "(no caption)" });
+  const model = image ? config.visionModel : config.model;
+  const t0 = Date.now();
+  const reasoning = /^(gpt-5|o\d)/.test(model);
   const res = await client.chat.completions.create({
-    model: image ? config.visionModel : config.model,
-    max_tokens: image ? 800 : 500,
-    temperature: 0, // extraction task — determinism over creativity
+    model,
+    max_completion_tokens: (image ? 1500 : 1024) * (reasoning ? 4 : 1),
+    // determinism over creativity; reasoning models reject explicit temperature
+    ...(reasoning ? {} : { temperature: 0 }),
     tools: [OPENAI_TOOL],
     tool_choice: { type: "function", function: { name: TOOL_NAME } },
     messages: [
@@ -295,13 +331,24 @@ async function parseWithOpenAI(
       { role: "user", content: userContent },
     ],
   });
-  const call = res.choices[0]?.message?.tool_calls?.[0];
+  const choice = res.choices[0];
+  const call = choice?.message?.tool_calls?.[0];
+  logCall(
+    "openai", model, choice?.finish_reason,
+    res.usage?.prompt_tokens, res.usage?.completion_tokens, Date.now() - t0,
+    call?.type === "function" ? call.function.arguments : null
+  );
+  if (choice?.finish_reason === "length") {
+    console.error(`[ai] TRUNCATED at max_tokens (out=${res.usage?.completion_tokens})`);
+    return { type: "none", reply: TRUNCATED_REPLY };
+  }
   if (!call || call.type !== "function") return { type: "none" };
   let raw: Record<string, unknown>;
   try {
     raw = JSON.parse(call.function.arguments) as Record<string, unknown>;
   } catch {
-    return { type: "none" };
+    console.error(`[ai] UNPARSEABLE tool arguments: ${call.function.arguments.slice(0, 300)}`);
+    return { type: "none", reply: TRUNCATED_REPLY };
   }
   return normalizeIntent(raw);
 }
@@ -324,12 +371,18 @@ function normalizeItems(raw: unknown): { amount: number; people: string[] | "all
   return items;
 }
 
+/** The model produced a structurally invalid intent — log why before dropping it. */
+function invalid(reason: string, raw: Record<string, unknown>): Intent {
+  console.error(`[ai] intent dropped (${reason}): ${JSON.stringify(raw).slice(0, 300)}`);
+  return { type: "none" };
+}
+
 function normalizeIntent(raw: Record<string, unknown>): Intent {
   const t = raw.type as string;
   switch (t) {
     case "add_expense": {
       const amount = Number(raw.amount);
-      if (!Number.isFinite(amount) || amount <= 0) return { type: "none" };
+      if (!Number.isFinite(amount) || amount <= 0) return invalid("bad amount", raw);
       return {
         type: "add_expense",
         amount,
@@ -358,7 +411,7 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
     }
     case "settle": {
       const amount = Number(raw.amount);
-      if (!Number.isFinite(amount) || amount <= 0) return { type: "none" };
+      if (!Number.isFinite(amount) || amount <= 0) return invalid("bad amount", raw);
       return {
         type: "settle",
         amount,
@@ -395,7 +448,7 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
         ...(t === "history" && raw.limit ? { limit: Number(raw.limit) } : {}),
       } as Intent;
     case "set_alias": {
-      if (!raw.alias) return { type: "none" };
+      if (!raw.alias) return invalid("missing alias", raw);
       const target = raw.target ? String(raw.target).trim() : undefined;
       return {
         type: "set_alias",

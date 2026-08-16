@@ -25,6 +25,8 @@ export interface ExecResult {
   clarify?: { ref: string; candidates: Member[] };
   /** Entry this reply confirms — the handler anchors the sent message to it. */
   txRef?: { kind: "expense" | "settlement"; id: number };
+  /** The intent failed (reply carries the ⚠️ message). Lets callers distinguish failure from confirmation. */
+  error?: boolean;
 }
 
 const toCents = (amount: number) => Math.round(amount * 100);
@@ -45,6 +47,8 @@ export class Service {
           return this.addExpense(intent, ctx);
         case "settle":
           return this.settle(intent, ctx);
+        case "settle_all":
+          return this.settleAll(intent.groupName, ctx);
         case "balance":
           return this.balance(intent, ctx);
         case "history":
@@ -99,11 +103,19 @@ export class Service {
           return intent.reply ? { reply: intent.reply } : {};
       }
     } catch (err) {
-      if (err instanceof NameResolutionError && ctx.isGroup) {
+      if (err instanceof NameResolutionError) {
         // Don't dead-end — ask, so the answer can teach us the nickname.
+        // In a DM there's no chat roster; offer people from the sender's groups.
+        const pool = ctx.isGroup
+          ? this.ledger.members(ctx.chatJid)
+          : [
+              ...new Map(
+                this.ledger.groupsOf(ctx.senderJid).flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])
+              ).values(),
+            ];
         const candidates = err.candidates.length
           ? err.candidates
-          : this.ledger.members(ctx.chatJid).filter((m) => m.jid !== ctx.senderJid);
+          : pool.filter((m) => m.jid !== ctx.senderJid);
         if (candidates.length > 0) {
           const list = candidates.map((c) => c.name).join(", ");
           const q = err.candidates.length
@@ -112,14 +124,14 @@ export class Service {
           return { reply: q, clarify: { ref: err.ref, candidates } };
         }
       }
-      if (err instanceof NameResolutionError) return { reply: `⚠️ ${err.message}` };
-      if (err instanceof Error) return { reply: `⚠️ ${err.message}` };
+      if (err instanceof NameResolutionError) return { reply: `⚠️ ${err.message}`, error: true };
+      if (err instanceof Error) return { reply: `⚠️ ${err.message}`, error: true };
       throw err;
     }
   }
 
   /** Resolve which group a DM-issued (or group) intent targets. */
-  private targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
+  targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
     if (ctx.isGroup) {
       return { jid: ctx.chatJid, name: "this group" };
     }
@@ -278,6 +290,34 @@ export class Service {
         `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
         (ctx.isGroup ? "" : ` in *${group.name}*`),
       txRef: { kind: "settlement", id },
+    };
+  }
+
+  /**
+   * Record one settlement per transfer in the computed plan. Amounts are the
+   * ledger's own numbers — the caller (LLM or command) supplies none.
+   */
+  private settleAll(groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const plan = this.ledger.settlementPlan(group.jid);
+    if (plan.length === 0) return { reply: "✨ Already all settled — nothing to do." };
+    const lines: string[] = [];
+    let lastId = 0;
+    for (const t of plan) {
+      lastId = this.ledger.addSettlement({
+        groupJid: group.jid,
+        fromJid: t.from,
+        toJid: t.to,
+        amountCents: t.amountCents,
+        note: "settle all",
+      });
+      lines.push(
+        `🤝 ${this.ledger.displayName(t.from)} paid ${this.ledger.displayName(t.to)} ${fmtMoney(t.amountCents)} _(s${lastId})_`
+      );
+    }
+    return {
+      reply: `*Settled everything:*\n${lines.join("\n")}\n✨ All square now.`,
+      txRef: { kind: "settlement", id: lastId },
     };
   }
 
