@@ -181,6 +181,11 @@ export interface ToolCtx {
   exec: ExecContext;
   service: Service;
   ledger: Ledger;
+  /**
+   * The sender's raw message. Lets a write be checked against what the human
+   * actually said, rather than trusting the model's arguments alone.
+   */
+  userText: string;
 }
 
 const WRITE_TOOLS = new Set([
@@ -196,6 +201,40 @@ const WRITE_TOOLS = new Set([
 ]);
 
 const err = (msg: string): ToolOutcome => ({ content: msg, isError: true });
+
+/** The money figure a write carries, if any — what the safety brakes act on. */
+function amountOf(intent: Intent): number | undefined {
+  switch (intent.type) {
+    case "add_expense":
+    case "settle":
+    case "edit_entry":
+      return intent.amount;
+    default:
+      // settle_all carries no amount by design: its transfers are computed from
+      // the ledger, never supplied by the model, so there is nothing to vet.
+      return undefined;
+  }
+}
+
+/**
+ * Every money figure the sender's own message actually states, with Indian
+ * shorthand expanded ("1.2k" → 1200, "5cr" → 5,00,00,000). Used to tell an
+ * explicit correction from a number the model made up.
+ */
+function statedAmounts(text: string): Set<number> {
+  const out = new Set<number>();
+  for (const m of text.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(cr(?:ore)?s?|lakhs?|lacs?|[klm])?/gi)) {
+    const base = Number(m[1].replace(/,/g, ""));
+    if (!Number.isFinite(base)) continue;
+    out.add(base);
+    const suffix = (m[2] ?? "").toLowerCase();
+    if (suffix.startsWith("cr")) out.add(base * 1e7);
+    else if (suffix.startsWith("la") || suffix === "l") out.add(base * 1e5); // lakh/lac/l
+    else if (suffix === "k") out.add(base * 1e3);
+    else if (suffix === "m") out.add(base * 1e6);
+  }
+  return out;
+}
 
 function num(v: unknown): number | undefined {
   const n = Number(v);
@@ -342,14 +381,28 @@ export async function executeTool(
   const intent = buildIntent(name, input ?? {});
   if (typeof intent === "string") return err(intent);
 
-  // Sanity brake: amounts this large are usually a misread or a hallucination.
-  // Nothing is written until the sender explicitly confirms.
-  if ((intent.type === "add_expense" || intent.type === "settle") && intent.amount > config.maxAmount) {
-    const q = `⚠️ That's ${fmtMoney(Math.round(intent.amount * 100))} — unusually large. Reply *yes* to record it, or rephrase.`;
-    return {
-      content: `amount ${intent.amount} exceeds the safety threshold — the user has been asked to confirm; nothing was recorded`,
-      needsConfirm: { intent, question: q },
-    };
+  // Sanity brakes. Neither one writes anything until the sender confirms.
+  const amount = amountOf(intent);
+  if (amount !== undefined) {
+    // 1. Amounts this large are usually a misread or a hallucination.
+    if (amount > config.maxAmount) {
+      const q = `⚠️ That's ${fmtMoney(Math.round(amount * 100))} — unusually large. Reply *yes* to record it, or rephrase.`;
+      return {
+        content: `amount ${amount} exceeds the safety threshold — the user has been asked to confirm; nothing was recorded`,
+        needsConfirm: { intent, question: q },
+      };
+    }
+    // 2. An amount on an EDIT that the sender never actually said is the model
+    //    inventing a figure for an entry they already agreed to — how a confirmed
+    //    ₹5cr silently became ₹50cr in production. Corrections that name their
+    //    number ("it was 200 not 2000") pass straight through.
+    if (intent.type === "edit_entry" && !statedAmounts(tctx.userText).has(amount)) {
+      const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
+      return {
+        content: `the sender's message states no such amount (${amount}) — asked them to confirm; nothing was changed`,
+        needsConfirm: { intent, question: q },
+      };
+    }
   }
 
   const result = await service.execute(intent, exec);

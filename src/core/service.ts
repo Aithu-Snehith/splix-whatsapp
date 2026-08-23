@@ -31,6 +31,35 @@ export interface ExecResult {
 
 const toCents = (amount: number) => Math.round(amount * 100);
 
+/** Intents that change the ledger. Every one of these is logged when it succeeds. */
+const WRITE_INTENTS = new Set<Intent["type"]>([
+  "add_expense",
+  "settle",
+  "settle_all",
+  "undo",
+  "delete_entry",
+  "edit_entry",
+  "set_alias",
+]);
+
+/** The money/label detail worth keeping in the write log, per intent kind. */
+function describeWrite(intent: Intent): string {
+  switch (intent.type) {
+    case "add_expense":
+      return ` ${fmtMoney(toCents(intent.amount))} "${intent.description}"`;
+    case "settle":
+      return ` ${fmtMoney(toCents(intent.amount))} ${intent.from}→${intent.to}`;
+    case "edit_entry":
+      return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
+    case "delete_entry":
+      return intent.ref ? ` ${intent.ref}` : "";
+    case "set_alias":
+      return ` "${intent.alias}"${intent.target ? ` → ${intent.target}` : ""}`;
+    default:
+      return "";
+  }
+}
+
 export function fmtMoney(cents: number, cur = config.currency): string {
   const v = Math.abs(cents) / 100;
   const s = Number.isInteger(v) ? v.toLocaleString("en-IN") : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -41,6 +70,24 @@ export class Service {
   constructor(private ledger: Ledger) {}
 
   async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
+    const result = await this.run(intent, ctx);
+    // Audit trail for every ledger write, on every path — including the handler's
+    // "yes" confirmation, which bypasses the agent loop and so logged nothing at
+    // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
+    // we can never reconstruct afterwards.
+    if (WRITE_INTENTS.has(intent.type) && !result.error && !result.clarify) {
+      const ref = result.txRef
+        ? `${result.txRef.kind === "expense" ? "e" : "s"}${result.txRef.id}`
+        : "—";
+      console.log(
+        `[write] ${ref} ${intent.type}${describeWrite(intent)} by ${this.ledger.displayName(ctx.senderJid)}` +
+          (ctx.isGroup ? "" : " (via DM)")
+      );
+    }
+    return result;
+  }
+
+  private async run(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
     try {
       switch (intent.type) {
         case "add_expense":

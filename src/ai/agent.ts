@@ -123,6 +123,7 @@ export async function runAgent(
           exec: execCtx,
           service: deps.service,
           ledger: deps.ledger,
+          userText: text,
         });
         if (!outcome.isError && !outcome.clarify && !outcome.needsConfirm) {
           if (outcome.confirmation) {

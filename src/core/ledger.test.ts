@@ -119,4 +119,40 @@ const r4 = await service.execute(
 );
 assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
 
+// --- every ledger write logs, on EVERY path ---
+// Regression: writes made through the handler's "yes" confirmation path returned
+// before any logging, so two real prod writes left no trace at all. Logging lives
+// in Service.execute precisely because every path funnels through it.
+{
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  try {
+    await service.execute(
+      { type: "add_expense", amount: 250, description: "logged-write", payer: "me",
+        participants: "all", splitMode: "equal" },
+      ctx
+    );
+  } finally {
+    console.log = realLog;
+  }
+  const write = lines.find((l) => l.startsWith("[write]"));
+  assert.ok(write, `a write must always log; captured: ${JSON.stringify(lines)}`);
+  assert.ok(write.includes("logged-write"), `log should name the entry: ${write}`);
+  assert.ok(/\be\d+\b/.test(write), `log should carry the ledger ref: ${write}`);
+}
+
+// reads stay quiet — the log is a write audit trail, not general chatter
+{
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  try {
+    await service.execute({ type: "balance" }, ctx);
+  } finally {
+    console.log = realLog;
+  }
+  assert.equal(lines.filter((l) => l.startsWith("[write]")).length, 0, "reads must not log writes");
+}
+
 console.log("✅ all core tests passed");

@@ -265,4 +265,69 @@ const toolTurns = (call: ChatCall) =>
   await runAgent("stats twice", promptCtx, execCtx, deps(mock));
 }
 
+// ---- 15. edit_entry above the safety threshold → needsConfirm, entry unchanged ----
+// Regression: the gate used to check only add_expense/settle, so an entry could be
+// added small and then edited to any amount at all. (prod: e16 → ₹50,00,00,000)
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: SNEH, amountCents: 10000, description: "gate-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 500000 } }]),
+  ]);
+  const res = await runAgent("make it 500000", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "a huge edit must ask before writing");
+  assert.ok(res?.reply?.includes("unusually large"));
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 10000, "nothing may change before confirmation");
+}
+
+// ---- 16. edit_entry with an amount the user never stated → needsConfirm ----
+// Regression: "snehith owes full" (no number at all) produced a silent 10x rewrite.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: SNEH, amountCents: 5000, description: "unlicensed-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900 } }]),
+  ]);
+  const res = await runAgent("snehith owes full", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "an invented amount must ask first");
+  assert.ok(res?.reply?.includes("didn't mention"), `unexpected question: ${res?.reply}`);
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 5000, "amount must not change");
+}
+
+// ---- 17. explicit correction: the amount IS in the message → applied, no prompt ----
+// The common repair path must stay friction-free.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: SNEH, amountCents: 200000, description: "licensed-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 200 } }]),
+    end(),
+  ]);
+  const res = await runAgent("it was 200 not 2000", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "a stated amount must not need confirmation");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 20000, "the correction must be applied");
+  assert.ok(res?.reply?.includes("✏️ Updated"));
+}
+
+// ---- 18. Indian shorthand counts as stated: "make it 1.2k" licenses 1200 ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: SNEH, amountCents: 50000, description: "shorthand-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 1200 } }]),
+    end(),
+  ]);
+  const res = await runAgent("make it 1.2k", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "1.2k must license 1200");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 120000);
+}
+
 console.log("✅ all agent tests passed");
