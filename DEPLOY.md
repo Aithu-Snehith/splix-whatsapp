@@ -34,7 +34,7 @@ isn't the deploy host and it ssh's in and deploys there.
 | Command | What it does |
 |---|---|
 | `./deploy.sh` | Full deploy with a health check |
-| `./deploy.sh --dry-run` | Pull, build, test — but **never restart**. Safe anytime |
+| `./deploy.sh --dry-run` | Build and test the target commit in a **scratch worktree**. Touches nothing in `/opt/splix` — not the source, not `dist/`, not the service. Safe anytime |
 | `./deploy.sh --rollback` | Return to the previously deployed commit |
 | `./deploy.sh --status` | What's deployed, and how far behind `origin/main` |
 

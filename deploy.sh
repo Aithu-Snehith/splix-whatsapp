@@ -61,27 +61,34 @@ main() {
   git fetch --quiet origin "$BRANCH"
   local target; target=$(git rev-parse "origin/$BRANCH")
 
-  if [[ $before == "$target" ]]; then
-    say "Already at $(short "$target") — nothing to pull"
-    [[ $mode == "dry-run" ]] && { say "Dry run: verifying the current tree builds"; build_and_test; }
+  if [[ $before != "$target" ]]; then
+    echo
+    git --no-pager log --oneline "$before..$target" | sed 's/^/    /'
+    echo
+  fi
+
+  # A dry run must leave production exactly as it found it, so it verifies the
+  # target commit in a scratch worktree instead of pulling. Building in place
+  # would leave dist/ ahead of the running process, and Restart=always would
+  # then ship unreviewed code by itself on the next crash.
+  if [[ $mode == "dry-run" ]]; then
+    verify_scratch "$target"
+    echo
+    say "Dry run passed for $(short "$target") — prod tree, dist/ and service untouched."
+    [[ $before == "$target" ]] && say "(that commit is the one already deployed)"
     exit 0
   fi
 
-  echo
-  git --no-pager log --oneline "$before..$target" | sed 's/^/    /'
-  echo
+  if [[ $before == "$target" ]]; then
+    say "Already at $(short "$target") — nothing to deploy"
+    exit 0
+  fi
 
   # --ff-only: refuse to deploy a tree that diverged from GitHub.
   say "Pulling $(short "$before") → $(short "$target")"
   git merge --ff-only --quiet "$target"
 
   build_and_test
-
-  if [[ $mode == "dry-run" ]]; then
-    say "Dry run — build and tests passed. NOT restarting."
-    say "The running service is still on the previous build. Re-run without --dry-run to ship."
-    exit 0
-  fi
 
   # Only recorded once we're committed to restarting, so --rollback always
   # points at the last version that actually served traffic.
@@ -111,6 +118,23 @@ preflight() {
   local branch; branch=$(git rev-parse --abbrev-ref HEAD)
   [[ $branch == "$BRANCH" ]] || die "on branch '$branch', expected '$BRANCH'"
   command -v node >/dev/null || die "node not found"
+}
+
+# Build and test a commit in a throwaway worktree, borrowing the deployed
+# node_modules so it stays quick. Touches nothing under $APP_DIR.
+verify_scratch() {
+  local target=$1
+  local wt
+  wt=$(mktemp -d "${TMPDIR:-/tmp}/splix-verify-XXXXXX")
+  rmdir "$wt"                        # git worktree add wants to create it itself
+  say "Verifying $(short "$target") in a scratch worktree"
+  git worktree add --quiet --detach "$wt" "$target"
+  ln -s "$APP_DIR/node_modules" "$wt/node_modules"
+  local rc=0
+  ( cd "$wt" && npm run build && npm test ) || rc=$?
+  git worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+  git worktree prune
+  (( rc == 0 )) || die "verification FAILED for $(short "$target") — nothing deployed"
 }
 
 build_and_test() {
