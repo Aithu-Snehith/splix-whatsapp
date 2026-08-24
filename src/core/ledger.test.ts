@@ -119,6 +119,110 @@ const r4 = await service.execute(
 );
 assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
 
+// --- edit_entry: changing WHO shares recomputes the split ---
+// This is the "shouldn't split this / snehith owes full" case that the bot
+// previously faked by writing the request into the description text.
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 900, description: "resplit-test", payer: "me",
+      participants: ["me", "Ravi", "Anu"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  assert.equal(ledger.getExpense(id)!.splits.length, 3);
+
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, participants: ["Snehith"] }, ctx);
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  const after = ledger.getExpense(id)!;
+  assert.equal(after.splits.length, 1, "only the named person should share it now");
+  assert.equal(after.splits[0].userJid, SNEH);
+  assert.equal(after.splits[0].shareCents, 90000, "the whole amount falls on them");
+  assert.equal(after.amountCents, 90000, "the total must not change");
+}
+
+// --- edit_entry: correcting the payer ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 100, description: "payer-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  assert.equal(ledger.getExpense(id)!.payerJid, SNEH);
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, payer: "Ravi" }, ctx);
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  assert.equal(ledger.getExpense(id)!.payerJid, RAVI, "payer must move to Ravi");
+}
+
+// --- edit_entry: switching to exact per-person amounts ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 1000, description: "exact-edit-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute(
+    { type: "edit_entry", ref: `e${id}`, participants: ["me", "Ravi"], splitMode: "exact", values: [700, 300] },
+    ctx
+  );
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  const by = new Map(ledger.getExpense(id)!.splits.map((s) => [s.userJid, s.shareCents]));
+  assert.equal(by.get(SNEH), 70000);
+  assert.equal(by.get(RAVI), 30000);
+}
+
+// --- edit_entry: an amount-only correction still rescales proportionally ---
+// Regression guard: adding re-split support must not break the common repair path.
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 1000, description: "rescale-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "exact", values: [700, 300] },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, amount: 100 }, ctx);
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  const after = ledger.getExpense(id)!;
+  const by = new Map(after.splits.map((s) => [s.userJid, s.shareCents]));
+  assert.equal(after.amountCents, 10000);
+  assert.equal(by.get(SNEH), 7000, "the 70/30 ratio must survive an amount-only correction");
+  assert.equal(by.get(RAVI), 3000);
+}
+
+// --- edit_entry: correcting who paid whom on a settlement ---
+{
+  const r = await service.execute({ type: "settle", amount: 50, from: "me", to: "Ravi" }, ctx);
+  const id = r.txRef!.id;
+  const e = await service.execute({ type: "edit_entry", ref: `s${id}`, from: "Anu", to: "Ravi" }, ctx);
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  assert.equal(ledger.getSettlement(id)!.fromJid, ANU, "settlement payer must move to Anu");
+}
+
+// --- edit_entry: a settlement can't be edited into paying yourself ---
+// Editing from/to is new, so this hole is new too: addSettlement already guards it.
+{
+  const r = await service.execute({ type: "settle", amount: 20, from: "me", to: "Ravi" }, ctx);
+  const id = r.txRef!.id;
+  const e = await service.execute({ type: "edit_entry", ref: `s${id}`, from: "Ravi" }, ctx);
+  assert.ok(e.error, "a self-settlement must be rejected");
+  assert.equal(ledger.getSettlement(id)!.fromJid, SNEH, "nothing may change on a rejected edit");
+}
+
+// --- edit_entry: an unknown name asks instead of guessing, and changes nothing ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 100, description: "clarify-edit-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const before = JSON.stringify(ledger.getExpense(id)!.splits);
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, participants: ["Zoya"] }, ctx);
+  assert.ok(e.clarify, "an unresolvable name must ask, not guess");
+  assert.equal(JSON.stringify(ledger.getExpense(id)!.splits), before, "nothing may change on clarify");
+}
+
 // --- every ledger write logs, on EVERY path ---
 // Regression: writes made through the handler's "yes" confirmation path returned
 // before any logging, so two real prod writes left no trace at all. Logging lives

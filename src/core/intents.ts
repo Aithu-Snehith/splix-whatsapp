@@ -93,12 +93,35 @@ export interface DeleteEntryIntent {
 }
 
 /** Correct a specific entry (same ref rules as delete_entry). */
+/**
+ * Correct any part of an entry. One intent covers every editable field —
+ * there is deliberately no per-field tool.
+ *
+ * Two split semantics, and the difference matters: an amount-only edit
+ * RESCALES the existing shares proportionally (so correcting a typo keeps a
+ * custom 70/30 split), while any participant/mode change RECOMPUTES shares
+ * from scratch.
+ */
 export interface EditEntryIntent {
   type: "edit_entry";
   ref?: string;
-  /** New total amount in currency units. Expense splits rescale proportionally. */
+  /** New total amount in currency units. */
   amount?: number;
   description?: string;
+  /** Expenses: who paid. */
+  payer?: string;
+  /** Expenses: who shares it. Triggers a full recompute of the shares. */
+  participants?: string[] | "all";
+  /** With participants "all": who to leave out. */
+  exclude?: string[];
+  /** Expenses: how to divide. Defaults to equal when people change. */
+  splitMode?: "equal" | "exact" | "shares" | "percent";
+  /** Expenses: aligned with participants, for exact/shares/percent. */
+  values?: number[];
+  /** Settlements: who paid. */
+  from?: string;
+  /** Settlements: who received. */
+  to?: string;
   groupName?: string;
 }
 

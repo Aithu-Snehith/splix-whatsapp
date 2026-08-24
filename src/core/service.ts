@@ -1,4 +1,4 @@
-import type { Ledger } from "./ledger.js";
+import type { Ledger, SplitSpec } from "./ledger.js";
 import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
@@ -472,16 +472,83 @@ export class Service {
   private editEntry(intent: EditEntryIntent, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(intent.groupName, ctx);
     const entry = this.resolveEntry(intent.ref, group.jid, ctx);
-    if (!intent.amount && !intent.description)
-      return { reply: "What should I change it to? e.g. \"it was 200\" or \"description: dinner\"" };
-    this.ledger.editEntry(entry.kind, entry.id, group.jid, {
+    const resolve = (ref: string) => this.resolve(ref, group.jid, ctx);
+    const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
+
+    // A change to who shares it, or how, means the shares get rebuilt rather
+    // than rescaled — see EditEntryIntent for why the two differ.
+    const resplit =
+      intent.participants !== undefined ||
+      intent.splitMode !== undefined ||
+      intent.values !== undefined;
+    if (
+      !intent.amount && !intent.description && !intent.payer &&
+      !resplit && !intent.from && !intent.to
+    )
+      return {
+        reply: 'What should I change it to? e.g. "it was 200", "Ravi paid", or "just me and Anu".',
+      };
+
+    if (entry.kind === "settlement") {
+      // Every name is resolved BEFORE the write, so an unknown one aborts the
+      // whole edit (as a clarify) rather than half-applying it.
+      const fromJid = intent.from ? resolve(intent.from) : undefined;
+      const toJid = intent.to ? resolve(intent.to) : undefined;
+      const before = this.ledger.getSettlement(entry.id)!;
+      if ((fromJid ?? before.fromJid) === (toJid ?? before.toJid))
+        throw new Error("Can't settle with yourself 🙂");
+      this.ledger.editEntry("settlement", entry.id, group.jid, {
+        amountCents: intent.amount ? toCents(intent.amount) : undefined,
+        description: intent.description,
+        fromJid,
+        toJid,
+      });
+      const s = this.ledger.getSettlement(entry.id)!;
+      return {
+        reply: `✏️ Updated ${tag}: ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)}`,
+        txRef: { kind: entry.kind, id: entry.id },
+      };
+    }
+
+    let split: SplitSpec | undefined;
+    if (resplit) {
+      const members = this.roster(group.jid);
+      let participants: string[];
+      if (intent.participants === "all") {
+        const excluded = new Set((intent.exclude ?? []).map(resolve));
+        participants = members.map((m) => m.jid).filter((j) => !excluded.has(j));
+      } else if (intent.participants) {
+        participants = [...new Set(intent.participants.map(resolve))];
+      } else {
+        // Only the mode/values moved — keep the same people, in stored order.
+        participants = this.ledger.getExpense(entry.id)!.splits.map((s) => s.userJid);
+      }
+      if (participants.length === 0) throw new Error("Nobody left to split with!");
+      const mode = intent.splitMode ?? "equal";
+      split = {
+        participants,
+        mode,
+        values: mode === "exact" ? intent.values?.map(toCents) : intent.values,
+      };
+    }
+
+    this.ledger.editEntry("expense", entry.id, group.jid, {
       amountCents: intent.amount ? toCents(intent.amount) : undefined,
       description: intent.description,
+      payerJid: intent.payer ? resolve(intent.payer) : undefined,
+      split,
     });
-    const updated = this.ledger.getEntry(entry.kind, entry.id, group.jid)!;
-    const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
+
+    // Show the resulting split in full: the bot claiming a change it didn't
+    // make is exactly what this reply exists to make impossible.
+    const rec = this.ledger.getExpense(entry.id)!;
+    const perLine = rec.splits
+      .map((s) => `${this.ledger.displayName(s.userJid)} ${fmtMoney(s.shareCents)}`)
+      .join(", ");
     return {
-      reply: `✏️ Updated ${tag}: ${updated.text} — now ${fmtMoney(updated.amountCents)}`,
+      reply:
+        `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.displayName(rec.payerJid)}\n` +
+        `↳ ${perLine}`,
       txRef: { kind: entry.kind, id: entry.id },
     };
   }

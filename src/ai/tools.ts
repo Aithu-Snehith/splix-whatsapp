@@ -108,13 +108,25 @@ export const AGENT_TOOLS: ToolDef[] = [
   },
   {
     name: "edit_entry",
-    description: "Correct an entry's amount and/or description ('it was 200 not 2000', 'make e5 350'). Same ref rules as delete_entry.",
+    description:
+      "Correct ANY part of an existing entry — amount, label, who paid, or who shares it. This is the only edit tool; use it for every correction. Same ref rules as delete_entry. Changing the people recomputes the shares exactly; changing only the amount keeps the existing proportions.",
     schema: {
       type: "object",
       properties: {
         ref: { type: "string" },
-        newAmount: { type: "number" },
-        newDescription: { type: "string" },
+        newAmount: { type: "number", description: "Corrected total, in plain currency units" },
+        newDescription: { type: "string", description: "Corrected label" },
+        newPayer: person("Expenses: who actually paid, if that was wrong"),
+        participants: {
+          description:
+            "Expenses: the CORRECTED set of people sharing this expense, or 'all'. Use for 'shouldn't be split', 'only me and Ravi', 'X owes the whole thing' — for one person, pass just that one name.",
+          anyOf: [{ type: "array", items: { type: "string" } }, { type: "string", enum: ["all"] }],
+        },
+        exclude: { type: "array", items: { type: "string" }, description: "With participants='all': names to leave out" },
+        splitMode: { type: "string", enum: ["equal", "exact", "shares", "percent"] },
+        values: { type: "array", items: { type: "number" }, description: "For exact/shares/percent: one value per participant, same order" },
+        newFrom: person("Settlements: who paid, if that was wrong"),
+        newTo: person("Settlements: who received, if that was wrong"),
         groupName,
       },
     },
@@ -325,6 +337,19 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
         ref: a.ref ? String(a.ref) : undefined,
         amount: num(a.newAmount),
         description: a.newDescription ? String(a.newDescription).slice(0, 100) : undefined,
+        payer: a.newPayer ? String(a.newPayer) : undefined,
+        participants:
+          a.participants === "all" ||
+          (Array.isArray(a.participants) && a.participants.length === 1 && a.participants[0] === "all")
+            ? "all"
+            : Array.isArray(a.participants) && a.participants.length
+              ? a.participants.map(String)
+              : undefined,
+        exclude: Array.isArray(a.exclude) ? a.exclude.map(String) : undefined,
+        splitMode: (a.splitMode as "equal" | "exact" | "shares" | "percent") ?? undefined,
+        values: Array.isArray(a.values) ? a.values.map(Number) : undefined,
+        from: a.newFrom ? String(a.newFrom) : undefined,
+        to: a.newTo ? String(a.newTo) : undefined,
         groupName: gn,
       };
     case "remind":

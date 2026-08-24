@@ -20,6 +20,33 @@ export interface ExpenseRecord {
   splits: { userJid: string; shareCents: number }[];
 }
 
+/**
+ * Divide an amount into integer shares per the split spec. Always sums exactly
+ * to the total. Shared by the initial split and by any later re-split, so the
+ * two can never drift apart.
+ */
+function computeShares(amountCents: number, split: SplitSpec): number[] {
+  const { participants, mode, values } = split;
+  if (participants.length === 0) throw new Error("No participants for split");
+  switch (mode) {
+    case "equal":
+      return equalShares(amountCents, participants.length);
+    case "exact": {
+      if (!values || values.length !== participants.length)
+        throw new Error("Exact split needs an amount per participant");
+      const sum = values.reduce((a, b) => a + b, 0);
+      if (sum !== amountCents)
+        throw new Error(`Exact shares sum to ${sum / 100} but the expense is ${amountCents / 100}`);
+      return values;
+    }
+    case "shares":
+    case "percent":
+      if (!values || values.length !== participants.length)
+        throw new Error("Weighted split needs a weight per participant");
+      return weightedShares(amountCents, values);
+  }
+}
+
 export class Ledger {
   constructor(private db: Database.Database) {}
 
@@ -138,31 +165,8 @@ export class Ledger {
     createdBy: string;
     split: SplitSpec;
   }): ExpenseRecord {
-    const { participants, mode, values } = opts.split;
-    if (participants.length === 0) throw new Error("No participants for split");
-    let shares: number[];
-    switch (mode) {
-      case "equal":
-        shares = equalShares(opts.amountCents, participants.length);
-        break;
-      case "exact": {
-        if (!values || values.length !== participants.length)
-          throw new Error("Exact split needs an amount per participant");
-        const sum = values.reduce((a, b) => a + b, 0);
-        if (sum !== opts.amountCents)
-          throw new Error(
-            `Exact shares sum to ${sum / 100} but the expense is ${opts.amountCents / 100}`
-          );
-        shares = values;
-        break;
-      }
-      case "shares":
-      case "percent":
-        if (!values || values.length !== participants.length)
-          throw new Error("Weighted split needs a weight per participant");
-        shares = weightedShares(opts.amountCents, values);
-        break;
-    }
+    const { participants } = opts.split;
+    const shares = computeShares(opts.amountCents, opts.split);
     const tx = this.db.transaction(() => {
       const info = this.db
         .prepare(
@@ -322,7 +326,17 @@ export class Ledger {
     kind: "expense" | "settlement",
     id: number,
     groupJid: string,
-    changes: { amountCents?: number; description?: string }
+    changes: {
+      amountCents?: number;
+      description?: string;
+      /** Expenses: who paid. */
+      payerJid?: string;
+      /** Expenses: recompute shares from scratch, instead of rescaling them. */
+      split?: SplitSpec;
+      /** Settlements: who paid / who received. */
+      fromJid?: string;
+      toJid?: string;
+    }
   ): boolean {
     const entry = this.getEntry(kind, id, groupJid);
     if (!entry) return false;
@@ -330,7 +344,21 @@ export class Ledger {
       if (kind === "expense") {
         if (changes.description)
           this.db.prepare(`UPDATE expenses SET description = ? WHERE id = ?`).run(changes.description, id);
-        if (changes.amountCents && changes.amountCents !== entry.amountCents) {
+        if (changes.payerJid)
+          this.db.prepare(`UPDATE expenses SET payer_jid = ? WHERE id = ?`).run(changes.payerJid, id);
+
+        const amountCents = changes.amountCents ?? entry.amountCents;
+        if (changes.split) {
+          // Who shares it changed → the old shares mean nothing. Rebuild them
+          // through the same math the original split used.
+          const shares = computeShares(amountCents, changes.split);
+          this.db.prepare(`DELETE FROM expense_splits WHERE expense_id = ?`).run(id);
+          const ins = this.db.prepare(
+            `INSERT INTO expense_splits (expense_id, user_jid, share_cents) VALUES (?, ?, ?)`
+          );
+          changes.split.participants.forEach((p, i) => ins.run(id, p, shares[i]));
+        } else if (changes.amountCents && changes.amountCents !== entry.amountCents) {
+          // Amount-only correction → preserve whatever ratio is already there.
           const splits = this.db
             .prepare(`SELECT user_jid AS u, share_cents AS c FROM expense_splits WHERE expense_id = ?`)
             .all(id) as { u: string; c: number }[];
@@ -340,13 +368,18 @@ export class Ledger {
           scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
           const upd = this.db.prepare(`UPDATE expense_splits SET share_cents = ? WHERE expense_id = ? AND user_jid = ?`);
           for (const s of scaled) upd.run(s.c, id, s.u);
-          this.db.prepare(`UPDATE expenses SET amount_cents = ? WHERE id = ?`).run(changes.amountCents, id);
         }
+        if (changes.amountCents)
+          this.db.prepare(`UPDATE expenses SET amount_cents = ? WHERE id = ?`).run(changes.amountCents, id);
       } else {
         if (changes.amountCents)
           this.db.prepare(`UPDATE settlements SET amount_cents = ? WHERE id = ?`).run(changes.amountCents, id);
         if (changes.description)
           this.db.prepare(`UPDATE settlements SET note = ? WHERE id = ?`).run(changes.description, id);
+        if (changes.fromJid)
+          this.db.prepare(`UPDATE settlements SET from_jid = ? WHERE id = ?`).run(changes.fromJid, id);
+        if (changes.toJid)
+          this.db.prepare(`UPDATE settlements SET to_jid = ? WHERE id = ?`).run(changes.toJid, id);
       }
     });
     tx();

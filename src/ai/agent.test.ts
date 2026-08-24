@@ -330,4 +330,44 @@ const toolTurns = (call: ChatCall) =>
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 120000);
 }
 
+// ---- 19. the prod scenario end-to-end: "X owes the whole thing" actually re-splits ----
+// Previously the model had no field for this, wrote it into the description, and
+// then insisted the split had changed. Now it is a real edit, and the confirmation
+// shows the resulting shares so a false claim would be visible.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: RAVI, amountCents: 60000, description: "matrimony",
+    createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, participants: ["Snehith"] } }]),
+    end(),
+  ]);
+  const res = await runAgent("snehith owes full, shouldn't be split", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "no amount changed, so nothing to confirm");
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.splits.length, 1, "only Snehith should share it");
+  assert.equal(after.splits[0].userJid, SNEH);
+  assert.equal(after.splits[0].shareCents, 60000);
+  assert.equal(after.amountCents, 60000, "the total must be untouched");
+  assert.ok(res?.reply?.includes("Snehith ₹600"), `confirmation must show the new split: ${res?.reply}`);
+}
+
+// ---- 20. a description-only edit cannot silently stand in for a split change ----
+// The old failure wrote the request into the label; that must leave shares alone.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payerJid: RAVI, amountCents: 40000, description: "dinner",
+    createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newDescription: "dinner (Snehith owes full)" } }]),
+    end(),
+  ]);
+  await runAgent("label it snehith owes full", promptCtx, execCtx, deps(mock));
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.splits.length, 2, "a label change must not touch the split");
+  assert.equal(after.splits[0].shareCents, 20000, "shares stay 50/50");
+}
+
 console.log("✅ all agent tests passed");
