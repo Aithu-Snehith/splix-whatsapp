@@ -21,7 +21,16 @@ export async function startConnection(cb: ConnectionCallbacks): Promise<void> {
     logger,
     markOnlineOnConnect: false, // don't suppress the owner phone's notifications
     syncFullHistory: false,
-    generateHighQualityLinkPreview: true, // web-ledger links render as tappable cards
+    // Off deliberately. This flag makes Baileys UPLOAD the page's og:image as a
+    // thumbnail, and the ledger page has no og:image — so `const [image] =
+    // info.images` is undefined and Baileys' upload branch (unlike its fallback)
+    // passes it straight to getStream, which does `item.url.toString()` and
+    // throws. The whole preview was then dropped: every dashboard link since
+    // d9ebcdf logged "url generation failed" and sent with NO card at all.
+    // Off, Baileys takes its guarded path and the link previews properly from
+    // og:title/og:description. Add an og:image to src/web/server.ts and this can
+    // go back to true — see the precondition test in src/web/server.test.ts.
+    generateHighQualityLinkPreview: false,
   });
 
   sock.ev.on("creds.update", saveCreds);
