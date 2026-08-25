@@ -92,12 +92,27 @@ payments no longer sum to it.
 
 | Edit | Behaviour |
 |---|---|
-| amount only | splits **and** payments both rescale proportionally; for one payer this simply means they now paid the new amount |
+| amount only, **one** payer | that payer now paid the new total; splits rescale proportionally as they do today |
+| amount only, **several** payers | **rejected** — ask who paid what now |
 | payers given | payment rows replaced wholesale; must sum to the amount (new or existing) |
 | amount + payers | the new payers must sum to the new amount |
 
-Rounding drift goes to the largest payer, the same technique already used for
-splits.
+Payments are deliberately **not** rescaled proportionally across several payers.
+It would be cheap to implement — five lines, the same shape as the split
+rescale — but it would be dishonest: correcting ₹1,757 to ₹1,857 would silently
+record ₹1,148.83 and ₹708.17 as what two people paid, when in reality one of
+them paid ₹100 more. Inventing a fact nobody stated is the failure this whole
+piece of work exists to stop.
+
+So the multi-payer case asks instead:
+
+> e40 has two payers — tell me what each paid now, e.g. "Snehith 1187, Arjun 670".
+
+Splits still rescale proportionally in every case; only payments are held back,
+because a split ratio is a decision the group made while a payment is a fact
+about the world.
+
+Rounding drift goes to the largest share, the technique already used for splits.
 
 ## Service validation
 
@@ -165,7 +180,10 @@ existing usage.
 - multi-payer add; balances still sum to zero
 - payments not summing to a stated total → rejected, nothing written
 - total derived when not stated
-- amount-only edit rescales payments *and* splits, invariant holds
+- amount-only edit, one payer: payer follows the new total, splits rescale,
+  invariant holds
+- amount-only edit, several payers: rejected, nothing written, message names the
+  entry and asks what each paid
 - `newPayers` replaces the payer set
 - duplicate payers merge
 - unknown payer name clarifies and writes nothing

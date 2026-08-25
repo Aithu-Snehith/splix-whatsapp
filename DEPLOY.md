@@ -109,11 +109,67 @@ bill photos (OpenAI) / claude-haiku-4-5 (Anthropic).
 
 ## Backups
 
-Everything that matters is `/opt/splix/data/`. A nightly cron like:
+Everything that matters is `/opt/splix/data/`.
+
+> ⚠️ **Do not `tar`/`cp` the live database.** The ledger runs in WAL mode, so
+> copying `splix.db` while the service is writing can capture a torn snapshot.
+> Use SQLite's backup API, which is safe against a live writer.
+
+### Taking a backup
 
 ```bash
-0 3 * * * tar czf /root/backups/splix-$(date +\%F).tgz -C /opt/splix data
+TS=$(date +%Y%m%d-%H%M%S); mkdir -p /root/backups
+sqlite3 /opt/splix/data/splix.db ".backup '/root/backups/splix-$TS.db'"   # consistent
+tar czf /root/backups/splix-auth-$TS.tgz -C /opt/splix/data auth          # session files
+git -C /opt/splix rev-parse HEAD > /root/backups/splix-commit-$TS.txt     # code to match
 ```
+
+Always take one before a schema migration. Verify it before trusting it:
+
+```bash
+sqlite3 /root/backups/splix-$TS.db "PRAGMA integrity_check;"   # expect: ok
+sqlite3 /root/backups/splix-$TS.db "SELECT COUNT(*) FROM expenses;"
+```
+
+A nightly cron:
+
+```bash
+0 3 * * * sqlite3 /opt/splix/data/splix.db ".backup '/root/backups/splix-$(date +\%F).db'"
+```
+
+### Restoring — full revert of code *and* data
+
+Returns production to exactly the state captured by one backup set.
+
+```bash
+TS=<timestamp of the backup set>
+systemctl stop splix
+
+# 1. Database. Removing -wal/-shm is REQUIRED: a stale WAL written against a
+#    newer schema will corrupt or refuse to open the restored file.
+cp /root/backups/splix-$TS.db /opt/splix/data/splix.db
+rm -f /opt/splix/data/splix.db-wal /opt/splix/data/splix.db-shm
+
+# 2. WhatsApp session — only if the session itself broke; skip otherwise.
+# rm -rf /opt/splix/data/auth && tar xzf /root/backups/splix-auth-$TS.tgz -C /opt/splix/data
+
+# 3. Code, back to the commit that matches that database's schema.
+cd /opt/splix
+git checkout "$(cat /root/backups/splix-commit-$TS.txt)"
+npm run build
+
+systemctl start splix
+journalctl -u splix -n 20 --no-pager      # expect "✅ Connected as …"
+```
+
+Then confirm the ledger is intact — balances should read as they did before:
+
+```bash
+sqlite3 /opt/splix/data/splix.db "SELECT COUNT(*) FROM expenses;"
+```
+
+Step 3 leaves a detached HEAD on purpose. Once `main` is healthy again, resume
+with `./deploy.sh`.
 
 ## Local development
 
