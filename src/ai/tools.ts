@@ -33,6 +33,19 @@ export const AGENT_TOOLS: ToolDef[] = [
         amount: { type: "number", description: "Total amount in plain currency units, decimals preserved exactly" },
         description: { type: "string", description: "Short label, e.g. 'dinner'" },
         payer: person("'me' if the sender paid, else the name EXACTLY as the user wrote it — never substitute 'me' for a named payer"),
+        payers: {
+          type: "array",
+          description:
+            "ONLY when more than one person paid this one expense. One entry per payer with the exact amount THEY paid; the amounts must add up to the total. If a single person paid, omit this and use `payer`. Never guess an amount — if the message doesn't say who paid what, ask.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "The payer, exactly as the user wrote it" },
+              amount: { type: "number", description: "What this person paid, in plain currency units" },
+            },
+            required: ["name", "amount"],
+          },
+        },
         participants: {
           description: "Names sharing the cost, or 'all' for the whole group. Include the payer unless the user says otherwise.",
           anyOf: [{ type: "array", items: { type: "string" } }, { type: "string", enum: ["all"] }],
@@ -57,7 +70,12 @@ export const AGENT_TOOLS: ToolDef[] = [
           },
         },
       },
-      required: ["amount", "description"],
+      // `amount` is intentionally NOT required: when several people paid
+      // (see `payers`), the total is derived from what they each paid —
+      // requiring `amount` here would push the model to invent one to
+      // satisfy the schema. buildIntent rejects the call only when BOTH
+      // `amount` and `payers` are missing.
+      required: ["description"],
     },
   },
   {
@@ -117,6 +135,18 @@ export const AGENT_TOOLS: ToolDef[] = [
         newAmount: { type: "number", description: "Corrected total, in plain currency units" },
         newDescription: { type: "string", description: "Corrected label" },
         newPayer: person("Expenses: who actually paid, if that was wrong"),
+        newPayers: {
+          type: "array",
+          description: "Expenses: the CORRECTED set of payers — replaces all of them. One entry per payer with the exact amount THEY paid; the amounts must add up to the total. Never guess an amount — if the message doesn't say what someone paid, ask.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "The payer, exactly as the user wrote it" },
+              amount: { type: "number", description: "What this person paid, in plain currency units" },
+            },
+            required: ["name", "amount"],
+          },
+        },
         participants: {
           description:
             "Expenses: the CORRECTED set of people sharing this expense, or 'all'. Use for 'shouldn't be split', 'only me and Ravi', 'X owes the whole thing' — for one person, pass just that one name.",
@@ -218,8 +248,12 @@ const err = (msg: string): ToolOutcome => ({ content: msg, isError: true });
 function amountOf(intent: Intent): number | undefined {
   switch (intent.type) {
     case "add_expense":
-    case "settle":
     case "edit_entry":
+      // The effective total: what was stated, else what the payers add up to.
+      // Reading intent.amount alone would leave both brakes below silently
+      // skipped whenever the total is derived from `payers`.
+      return intent.amount ?? intent.payers?.reduce((a, p) => a + p.amount, 0);
+    case "settle":
       return intent.amount;
     default:
       // settle_all carries no amount by design: its transfers are computed from
@@ -271,18 +305,37 @@ function normalizeItems(raw: unknown): { amount: number; people: string[] | "all
   return items;
 }
 
+/** Payer entries from the model: one name + one amount each, all positive. */
+function normalizePayers(raw: unknown): { name: string; amount: number }[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: { name: string; amount: number }[] = [];
+  for (const p of raw as Record<string, unknown>[]) {
+    const amount = num(p?.amount);
+    const name = p?.name ? String(p.name).trim() : "";
+    if (!amount || !name) return undefined; // one bad entry → distrust all
+    out.push({ name, amount });
+  }
+  return out;
+}
+
 /** Build the Intent for a tool call, or an error message when the input is invalid. */
 function buildIntent(name: string, a: Record<string, unknown>): Intent | string {
   const gn = a.groupName ? String(a.groupName) : undefined;
   switch (name) {
     case "add_expense": {
       const amount = num(a.amount);
-      if (!amount) return "invalid amount — must be a positive number";
+      const payers = normalizePayers(a.payers);
+      // A total can be stated directly (`amount`) OR derived from what each
+      // payer paid (`payers`) — Task 2 made `amount` optional on the intent
+      // for exactly this. Reject only when NEITHER is present; when `amount`
+      // is absent, pass it through as undefined so the service derives it.
+      if (amount === undefined && !payers) return "invalid amount — must be a positive number, or supply payers";
       return {
         type: "add_expense",
         amount,
         description: String(a.description ?? "expense").slice(0, 100),
         payer: String(a.payer ?? "me"),
+        payers,
         participants:
           a.participants === "all" ||
           (Array.isArray(a.participants) && a.participants.length === 1 && a.participants[0] === "all")
@@ -338,6 +391,7 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
         amount: num(a.newAmount),
         description: a.newDescription ? String(a.newDescription).slice(0, 100) : undefined,
         payer: a.newPayer ? String(a.newPayer) : undefined,
+        payers: normalizePayers(a.newPayers),
         participants:
           a.participants === "all" ||
           (Array.isArray(a.participants) && a.participants.length === 1 && a.participants[0] === "all")
@@ -420,8 +474,16 @@ export async function executeTool(
     // 2. An amount on an EDIT that the sender never actually said is the model
     //    inventing a figure for an entry they already agreed to — how a confirmed
     //    ₹5cr silently became ₹50cr in production. Corrections that name their
-    //    number ("it was 200 not 2000") pass straight through.
-    if (intent.type === "edit_entry" && !statedAmounts(tctx.userText).has(amount)) {
+    //    number ("it was 200 not 2000") pass straight through. With `payers`,
+    //    the total is a derived sum that rarely appears verbatim ("snehith
+    //    paid 400 and ravi 200" never says "600") — so what must be licensed
+    //    is each individual payer amount, not their sum.
+    const stated = statedAmounts(tctx.userText);
+    const licensed =
+      intent.type === "edit_entry" && intent.payers?.length
+        ? intent.payers.every((p) => stated.has(p.amount))
+        : stated.has(amount);
+    if (intent.type === "edit_entry" && !licensed) {
       const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
       return {
         content: `the sender's message states no such amount (${amount}) — asked them to confirm; nothing was changed`,
@@ -443,7 +505,16 @@ export async function executeTool(
       },
     };
   }
-  if (result.error) return err(result.reply ?? "failed");
+  if (result.error) {
+    // `error: true` is overloaded: editEntry's benign "what should I change it
+    // to?" no-op (Task 3) also sets it, purely so Service.execute's write-audit
+    // gate skips it — it is not a failure. Every genuine failure reply is
+    // ⚠️-prefixed (see the catch-all in Service.run); this is the one
+    // error:true case that isn't. Surface it as ordinary tool content so the
+    // model relays the question instead of reporting a failed call.
+    if (!result.reply?.startsWith("⚠️")) return { content: result.reply ?? "" };
+    return err(result.reply ?? "failed");
+  }
 
   if (WRITE_TOOLS.has(name)) {
     return {

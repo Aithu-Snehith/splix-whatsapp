@@ -370,4 +370,104 @@ const toolTurns = (call: ChatCall) =>
   assert.equal(after.splits[0].shareCents, 20000, "shares stay 50/50");
 }
 
+// ---- 21. multi-payer add through the tool surface ----
+{
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      amount: 1757, description: "odyssey tickets",
+      payers: [{ name: "Snehith", amount: 1087 }, { name: "Ravi", amount: 670 }],
+      participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  const res = await runAgent("odyssey tickets 1757, I paid 1087 and ravi paid 670",
+    promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "1757 is stated, so no confirmation is needed");
+  const rec = ledger.getExpense(res!.txRef!.id)!;
+  assert.equal(rec.payers.length, 2);
+  assert.equal(rec.amountCents, 175700);
+  assert.ok(res?.reply?.includes("+"), `breakdown should show both payers: ${res?.reply}`);
+}
+
+// ---- 21b. add_expense with payers but NO amount field at all → total is derived ----
+// Regression: buildIntent used to reject any call missing `amount`, even though
+// Task 2 made AddExpenseIntent.amount optional specifically so the total could
+// come from `payers`. That made the derived-total path unreachable through the
+// agent — the only path real users have.
+{
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      description: "derived-total tickets",
+      payers: [{ name: "Snehith", amount: 300 }, { name: "Ravi", amount: 200 }],
+      participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  const res = await runAgent("snehith paid 300 and ravi paid 200 for tickets",
+    promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "no guard should reject the amount-less shape");
+  assert.ok(res?.txRef, `expected a write, got: ${JSON.stringify(res)}`);
+  const rec = ledger.getExpense(res!.txRef!.id)!;
+  assert.equal(rec.payers.length, 2);
+  assert.equal(rec.amountCents, 50000, "total must be derived from the payers, 300+200");
+}
+
+// ---- 22. the safety brake still fires on a DERIVED total ----
+// Regression: amountOf() read intent.amount, which is undefined when the
+// total comes from the payers — both brakes would have silently skipped.
+{
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      description: "huge-derived", payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }],
+      participants: "all", splitMode: "equal" } }]),
+  ]);
+  const res = await runAgent("we paid 90000 each", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "add_expense",
+    "a derived total over the ceiling must still ask");
+  assert.ok(res?.reply?.includes("unusually large"));
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+}
+
+// ---- 23. editing the payer set through the tool surface ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "tool-repayer",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
+    end(),
+  ]);
+  await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  assert.equal(ledger.getExpense(rec.id)!.payers.length, 2);
+}
+
+// ---- 24. edit_entry's benign no-op clarify must not read as a tool error ----
+// Regression: Task 3 made this no-op set `error: true` on the ExecResult purely
+// so Service.execute's write-audit gate would skip it (nothing was written).
+// executeTool read that flag literally and turned it into `isError: true` on
+// the ToolOutcome — so the model (and both provider adapters: Anthropic's
+// is_error block, OpenAI's "ERROR: " prefix) was told the tool call FAILED,
+// when really it's just a clarifying question. Every genuine failure reply is
+// ⚠️-prefixed; this one isn't, and that's the signal used to tell them apart.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000, description: "noop-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}` } }]),
+    (call) => {
+      const r = toolTurns(call)[0].results[0];
+      assert.notEqual(r.isError, true, "a clarifying question must not be reported as a tool error");
+      assert.ok(r.content.includes("What should I change"), `unexpected content: ${r.content}`);
+      return end("What should I change it to?");
+    },
+  ]);
+  const res = await runAgent("edit that", promptCtx, execCtx, deps(mock));
+  assert.equal(ledger.history(G, 200).length, before, "a no-op edit must not write anything");
+  assert.ok(res?.reply?.includes("What should I change"));
+}
+
 console.log("✅ all agent tests passed");
