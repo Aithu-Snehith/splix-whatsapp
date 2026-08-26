@@ -1,4 +1,5 @@
 import type { Ledger, SplitSpec } from "./ledger.js";
+import { fmtMoney } from "./ledger.js";
 import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
@@ -60,11 +61,7 @@ function describeWrite(intent: Intent): string {
   }
 }
 
-export function fmtMoney(cents: number, cur = config.currency): string {
-  const v = Math.abs(cents) / 100;
-  const s = Number.isInteger(v) ? v.toLocaleString("en-IN") : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return `${cur}${s}`;
-}
+export { fmtMoney } from "./ledger.js";
 
 export class Service {
   constructor(private ledger: Ledger) {}
@@ -256,7 +253,7 @@ export class Service {
       const shares = weightedShares(amountCents, parts.map((j) => weights.get(j)!));
       const rec = this.ledger.addExpense({
         groupJid: group.jid,
-        payerJid,
+        payers: [{ userJid: payerJid, paidCents: amountCents }],
         amountCents,
         description: intent.description,
         createdBy: ctx.senderJid,
@@ -267,7 +264,7 @@ export class Service {
         .join(", ");
       return {
         reply:
-          `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+          `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
           `↳ ${perLine}\n` +
           (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
           `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
@@ -300,7 +297,7 @@ export class Service {
 
     const rec = this.ledger.addExpense({
       groupJid: group.jid,
-      payerJid,
+      payers: [{ userJid: payerJid, paidCents: amountCents }],
       amountCents,
       description: intent.description,
       createdBy: ctx.senderJid,
@@ -316,7 +313,7 @@ export class Service {
 
     return {
       reply:
-        `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+        `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
         `↳ ${splitLine}\n` +
         (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
         `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
@@ -397,7 +394,7 @@ export class Service {
     const items = [
       ...this.ledger.history(group.jid, limit).map((e) => ({
         at: e.createdAt,
-        line: `💸 ${fmtDate(e.createdAt)} · *${e.description}* ${fmtMoney(e.amountCents)} — paid by ${this.ledger.displayName(e.payerJid)} _(e${e.id})_`,
+        line: `💸 ${fmtDate(e.createdAt)} · *${e.description}* ${fmtMoney(e.amountCents)} — paid by ${this.ledger.payerNames(e.payers)} _(e${e.id})_`,
       })),
       ...this.ledger.settlementHistory(group.jid, limit).map((s) => ({
         at: s.createdAt,
@@ -532,10 +529,11 @@ export class Service {
       };
     }
 
+    const rec0 = this.ledger.getExpense(entry.id)!;
     this.ledger.editEntry("expense", entry.id, group.jid, {
       amountCents: intent.amount ? toCents(intent.amount) : undefined,
       description: intent.description,
-      payerJid: intent.payer ? resolve(intent.payer) : undefined,
+      payers: intent.payer ? [{ userJid: resolve(intent.payer), paidCents: rec0.amountCents }] : undefined,
       split,
     });
 
@@ -547,7 +545,7 @@ export class Service {
       .join(", ");
     return {
       reply:
-        `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.displayName(rec.payerJid)}\n` +
+        `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
         `↳ ${perLine}`,
       txRef: { kind: entry.kind, id: entry.id },
     };

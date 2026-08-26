@@ -25,7 +25,7 @@ ledger.upsertUser(SNEH, "Snehith");
 ledger.upsertUser(RAVI, "Ravi");
 ledger.syncMembers(G, [SNEH, RAVI]);
 ledger.addExpense({
-  groupJid: G, payerJid: SNEH, amountCents: 120000, description: "dinner",
+  groupJid: G, payers: [{ userJid: SNEH, paidCents: 120000 }], amountCents: 120000, description: "dinner",
   createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
 });
 const token = ledger.getOrCreateWebToken(G);

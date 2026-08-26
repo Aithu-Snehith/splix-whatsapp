@@ -45,7 +45,7 @@ assert.throws(() => resolvePerson("Zoya", SNEH, ledger.members(G)), NameResoluti
 // --- expenses & balances ---
 // Sneh pays 1200 dinner, split all 3 → Ravi/Anu owe 400 each
 ledger.addExpense({
-  groupJid: G, payerJid: SNEH, amountCents: 120000, description: "dinner",
+  groupJid: G, payers: [{ userJid: SNEH, paidCents: 120000 }], amountCents: 120000, description: "dinner",
   createdBy: SNEH, split: { participants: [SNEH, RAVI, ANU], mode: "equal" },
 });
 let bal = ledger.balances(G);
@@ -56,7 +56,7 @@ assert.equal([...bal.values()].reduce((a, b) => a + b), 0);
 
 // Ravi pays 600 cab for Ravi+Anu only
 ledger.addExpense({
-  groupJid: G, payerJid: RAVI, amountCents: 60000, description: "cab",
+  groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "cab",
   createdBy: ANU, split: { participants: [RAVI, ANU], mode: "equal" },
 });
 bal = ledger.balances(G);
@@ -84,7 +84,7 @@ assert.equal([...bal.values()].reduce((a, b) => a + b), 0);
 // exact split must sum
 assert.throws(() =>
   ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 1000, description: "bad",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 1000 }], amountCents: 1000, description: "bad",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "exact", values: [400, 500] },
   })
 );
@@ -148,10 +148,10 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
     ctx
   );
   const id = r.txRef!.id;
-  assert.equal(ledger.getExpense(id)!.payerJid, SNEH);
+  assert.equal(ledger.getExpense(id)!.payers[0].userJid, SNEH);
   const e = await service.execute({ type: "edit_entry", ref: `e${id}`, payer: "Ravi" }, ctx);
   assert.ok(!e.error, `edit failed: ${e.reply}`);
-  assert.equal(ledger.getExpense(id)!.payerJid, RAVI, "payer must move to Ravi");
+  assert.equal(ledger.getExpense(id)!.payers[0].userJid, RAVI, "payer must move to Ravi");
 }
 
 // --- edit_entry: switching to exact per-person amounts ---

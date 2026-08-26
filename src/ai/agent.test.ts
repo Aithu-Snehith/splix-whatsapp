@@ -270,7 +270,7 @@ const toolTurns = (call: ChatCall) =>
 // added small and then edited to any amount at all. (prod: e16 → ₹50,00,00,000)
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 10000, description: "gate-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 10000 }], amountCents: 10000, description: "gate-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -286,7 +286,7 @@ const toolTurns = (call: ChatCall) =>
 // Regression: "snehith owes full" (no number at all) produced a silent 10x rewrite.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 5000, description: "unlicensed-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 5000 }], amountCents: 5000, description: "unlicensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -302,7 +302,7 @@ const toolTurns = (call: ChatCall) =>
 // The common repair path must stay friction-free.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 200000, description: "licensed-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 200000 }], amountCents: 200000, description: "licensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -318,7 +318,7 @@ const toolTurns = (call: ChatCall) =>
 // ---- 18. Indian shorthand counts as stated: "make it 1.2k" licenses 1200 ----
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 50000, description: "shorthand-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000, description: "shorthand-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -336,7 +336,7 @@ const toolTurns = (call: ChatCall) =>
 // shows the resulting shares so a false claim would be visible.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: RAVI, amountCents: 60000, description: "matrimony",
+    groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "matrimony",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -357,7 +357,7 @@ const toolTurns = (call: ChatCall) =>
 // The old failure wrote the request into the label; that must leave shares alone.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: RAVI, amountCents: 40000, description: "dinner",
+    groupJid: G, payers: [{ userJid: RAVI, paidCents: 40000 }], amountCents: 40000, description: "dinner",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([

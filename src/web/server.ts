@@ -52,7 +52,7 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
   const activity = [
     ...ledger.history(group.jid, 50).map((e) => ({
       at: e.createdAt,
-      html: `<span class="ico">💸</span><span class="what"><b>${esc(e.description)}</b> — paid by ${name(e.payerJid)} <span class="ref">e${e.id}</span></span><span class="amt">${fmtMoney(e.amountCents)}</span>`,
+      html: `<span class="ico">💸</span><span class="what"><b>${esc(e.description)}</b> — paid by ${esc(ledger.payerNames(e.payers))} <span class="ref">e${e.id}</span></span><span class="amt">${fmtMoney(e.amountCents)}</span>`,
     })),
     ...ledger.settlementHistory(group.jid, 50).map((s) => ({
       at: s.createdAt,

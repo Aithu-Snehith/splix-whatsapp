@@ -46,7 +46,6 @@ export function openDb(path: string): Database.Database {
     CREATE TABLE IF NOT EXISTS expenses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_jid TEXT NOT NULL REFERENCES groups(jid),
-      payer_jid TEXT NOT NULL REFERENCES users(jid),
       amount_cents INTEGER NOT NULL,    -- store money as integer paise/cents
       description TEXT NOT NULL,
       created_by TEXT NOT NULL,         -- who logged it
@@ -57,6 +56,12 @@ export function openDb(path: string): Database.Database {
       expense_id INTEGER NOT NULL REFERENCES expenses(id),
       user_jid TEXT NOT NULL REFERENCES users(jid),
       share_cents INTEGER NOT NULL,
+      PRIMARY KEY (expense_id, user_jid)
+    );
+    CREATE TABLE IF NOT EXISTS expense_payers (
+      expense_id INTEGER NOT NULL REFERENCES expenses(id),
+      user_jid   TEXT    NOT NULL REFERENCES users(jid),
+      paid_cents INTEGER NOT NULL,
       PRIMARY KEY (expense_id, user_jid)
     );
     CREATE TABLE IF NOT EXISTS settlements (
@@ -72,5 +77,23 @@ export function openDb(path: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_expenses_group ON expenses(group_jid, deleted);
     CREATE INDEX IF NOT EXISTS idx_settlements_group ON settlements(group_jid, deleted);
   `);
+  migratePayers(db);
   return db;
+}
+
+/**
+ * One-time move from expenses.payer_jid to the expense_payers table.
+ * Guarded on the column still existing, so it runs exactly once and
+ * re-opening a migrated database is a no-op.
+ */
+function migratePayers(db: Database.Database) {
+  const cols = (db.prepare(`PRAGMA table_info(expenses)`).all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes("payer_jid")) return;
+  db.transaction(() => {
+    // Every expense, deleted ones included — undelete must not lose the payer.
+    db.exec(`INSERT INTO expense_payers (expense_id, user_jid, paid_cents)
+             SELECT id, payer_jid, amount_cents FROM expenses`);
+    db.exec(`ALTER TABLE expenses DROP COLUMN payer_jid`);
+  })();
+  console.log("[migrate] moved payers into expense_payers");
 }
