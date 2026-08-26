@@ -29,6 +29,15 @@ export interface ExecResult {
   /** The intent failed (reply carries the ⚠️ message). Lets callers distinguish failure from confirmation. */
   error?: boolean;
   /**
+   * Set on editEntry's benign "what should I change it to?" no-op: nothing
+   * was written, but it is NOT a failure — just a clarifying question. Kept
+   * separate from `error` (which stays true too, so the write-audit gate
+   * below needs no other change) specifically so callers like tools.ts have
+   * a structural way to tell "genuine failure" apart from "nothing to do
+   * yet, ask" without guessing from the reply text (e.g. an ⚠️ prefix).
+   */
+  noop?: boolean;
+  /**
    * The effective, resolved total for a write (in cents) — set by
    * add_expense/settle/edit_entry so the `[write]` audit line can always
    * carry an amount, even when the intent itself never stated one (e.g. a
@@ -84,7 +93,7 @@ export class Service {
     // "yes" confirmation, which bypasses the agent loop and so logged nothing at
     // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
     // we can never reconstruct afterwards.
-    if (WRITE_INTENTS.has(intent.type) && !result.error && !result.clarify) {
+    if (WRITE_INTENTS.has(intent.type) && !result.error && !result.noop && !result.clarify) {
       const ref = result.txRef
         ? `${result.txRef.kind === "expense" ? "e" : "s"}${result.txRef.id}`
         : "—";
@@ -537,11 +546,14 @@ export class Service {
       !resplit && !intent.from && !intent.to
     )
       // Not an error the user needs an ⚠️ for — but it wrote nothing, so it
-      // must not be logged as a write either. `error: true` is how it opts
-      // out of the write-audit gate in Service.execute.
+      // must not be logged as a write either. `error: true` opts out of the
+      // write-audit gate in Service.execute (and is pinned by existing
+      // tests); `noop: true` is the structural signal callers like tools.ts
+      // use to also avoid presenting this to the model as a failed call.
       return {
         reply: 'What should I change it to? e.g. "it was 200", "Ravi paid", or "just me and Anu".',
         error: true,
+        noop: true,
       };
 
     if (entry.kind === "settlement") {
