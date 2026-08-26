@@ -410,6 +410,13 @@ export class Ledger {
           const scaled = payers.map((p) => ({ u: p.u, c: Math.round(p.c * factor) }));
           const drift = changes.amountCents - scaled.reduce((a, p) => a + p.c, 0);
           scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          // A payer's row must never end up at zero or below — addExpense
+          // already requires every payer to have paid something positive,
+          // so the rescale can't quietly create a payer who paid nothing.
+          if (scaled.some((p) => p.c <= 0))
+            throw new Error(
+              `${fmtMoney(changes.amountCents)} is too small to divide across ${scaled.length} payers — delete it and re-add with the right amounts.`
+            );
           const upd = this.db.prepare(`UPDATE expense_payers SET paid_cents = ? WHERE expense_id = ? AND user_jid = ?`);
           for (const p of scaled) upd.run(p.c, id, p.u);
         }
@@ -431,6 +438,13 @@ export class Ledger {
           const scaled = splits.map((s) => ({ u: s.u, c: Math.round(s.c * factor) }));
           const drift = changes.amountCents - scaled.reduce((a, s) => a + s.c, 0);
           scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          // A share may legitimately be zero (equalShares itself produces
+          // zeros when the total is smaller than the participant count) —
+          // only a NEGATIVE share is nonsense money.
+          if (scaled.some((s) => s.c < 0))
+            throw new Error(
+              `${fmtMoney(changes.amountCents)} is too small to divide across ${scaled.length} people — delete it and re-add with the right amounts.`
+            );
           const upd = this.db.prepare(`UPDATE expense_splits SET share_cents = ? WHERE expense_id = ? AND user_jid = ?`);
           for (const s of scaled) upd.run(s.c, id, s.u);
         }

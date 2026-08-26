@@ -238,6 +238,86 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   );
 }
 
+// --- edit_entry: amount-only rescale must never drive a payer's paidCents
+// to zero or below (drift-to-largest has no floor otherwise) ---
+{
+  const QUAD = "919000000004@s.whatsapp.net";
+  ledger.upsertUser(QUAD, "Quad");
+  const rec = ledger.addExpense({
+    groupJid: G,
+    payers: [
+      { userJid: SNEH, paidCents: 1000 },
+      { userJid: RAVI, paidCents: 1000 },
+      { userJid: ANU, paidCents: 1000 },
+      { userJid: QUAD, paidCents: 1000 },
+    ],
+    amountCents: 4000,
+    description: "four-payer-shrink-test",
+    createdBy: SNEH,
+    split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
+  });
+  assert.throws(
+    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }),
+    /too small/,
+    "shrinking 4000 -> 2 across 4 payers must be rejected, not silently drive a payer's paidCents to zero/negative"
+  );
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.amountCents, 4000, "amount must be unchanged after a rejected edit");
+  assert.deepEqual(
+    after.payers.map((p) => p.paidCents).sort((a, b) => a - b),
+    [1000, 1000, 1000, 1000],
+    "payer rows must be unchanged after a rejected edit — the throw must roll back the transaction"
+  );
+}
+
+// --- edit_entry: amount-only rescale must never drive a split share negative ---
+// (Zero IS allowed — see the "legitimate tiny expense" test below — only
+// negative money is the problem.)
+{
+  const QUAD = "919000000004@s.whatsapp.net";
+  const rec = ledger.addExpense({
+    groupJid: G,
+    payers: [{ userJid: SNEH, paidCents: 4000 }],
+    amountCents: 4000,
+    description: "four-way-split-shrink-test",
+    createdBy: SNEH,
+    split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
+  });
+  assert.throws(
+    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }),
+    /too small/,
+    "shrinking 4000 -> 2 across 4 participants must be rejected rather than producing a negative share"
+  );
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.amountCents, 4000, "amount must be unchanged after a rejected edit");
+  assert.deepEqual(
+    after.splits.map((s) => s.shareCents).sort((a, b) => a - b),
+    [1000, 1000, 1000, 1000],
+    "split rows must be unchanged after a rejected edit — the throw must roll back the transaction"
+  );
+}
+
+// --- a legitimate tiny expense (zero shares) must still be allowed ---
+// Guard-rail on the guard above: equalShares itself produces zeros when the
+// total is smaller than the participant count, and that must stay legal.
+{
+  const QUAD = "919000000004@s.whatsapp.net";
+  assert.deepEqual(equalShares(2, 4), [1, 1, 0, 0], "sanity: 2 paise across 4 people yields real zero shares");
+  const rec = ledger.addExpense({
+    groupJid: G,
+    payers: [{ userJid: SNEH, paidCents: 2 }],
+    amountCents: 2,
+    description: "tiny-expense-test",
+    createdBy: SNEH,
+    split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
+  });
+  const by = new Map(rec.splits.map((s) => [s.userJid, s.shareCents]));
+  assert.equal(by.get(SNEH), 1);
+  assert.equal(by.get(RAVI), 1);
+  assert.equal(by.get(ANU), 0);
+  assert.equal(by.get(QUAD), 0);
+}
+
 // --- edit_entry: correcting who paid whom on a settlement ---
 {
   const r = await service.execute({ type: "settle", amount: 50, from: "me", to: "Ravi" }, ctx);
