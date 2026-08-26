@@ -639,4 +639,43 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   );
 }
 
+// --- edit_entry: an EMPTY payers array is "nothing to change", same as an
+// absent one — not a signal to silently do nothing while claiming success.
+// Regression guard: the "nothing to change" guard tested array PRESENCE
+// (!intent.payers) while the composition logic tested array LENGTH
+// (intent.payers?.length), so `payers: []` slipped past the guard, fell
+// through every composition branch leaving `payers` undefined, and reached
+// ledger.editEntry as a true no-op — while still returning the "✏️ Updated"
+// success reply and logging a false [write] line. ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "empty-payers-noop-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const before = JSON.stringify(ledger.getExpense(id));
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  let e: Awaited<ReturnType<typeof service.execute>>;
+  try {
+    e = await service.execute({ type: "edit_entry", ref: `e${id}`, payers: [] }, ctx);
+  } finally {
+    console.log = realLog;
+  }
+  assert.ok(e.error, "an empty payers array must be treated as nothing-to-change, not a write");
+  assert.equal(
+    e.reply,
+    'What should I change it to? e.g. "it was 200", "Ravi paid", or "just me and Anu".',
+    "must give the same clarifying prompt as an absent payers field, not claim an update happened"
+  );
+  assert.equal(
+    lines.filter((l) => l.startsWith("[write]")).length,
+    0,
+    `an empty-payers no-op must not be logged as a write; captured: ${JSON.stringify(lines)}`
+  );
+  assert.equal(JSON.stringify(ledger.getExpense(id)), before, "the entry must be byte-identical");
+}
+
 console.log("✅ all core tests passed");

@@ -533,7 +533,7 @@ export class Service {
       intent.splitMode !== undefined ||
       intent.values !== undefined;
     if (
-      !intent.amount && !intent.description && !intent.payer && !intent.payers &&
+      !intent.amount && !intent.description && !intent.payer && !intent.payers?.length &&
       !resplit && !intent.from && !intent.to
     )
       // Not an error the user needs an ⚠️ for — but it wrote nothing, so it
