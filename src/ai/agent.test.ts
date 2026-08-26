@@ -270,7 +270,7 @@ const toolTurns = (call: ChatCall) =>
 // added small and then edited to any amount at all. (prod: e16 → ₹50,00,00,000)
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 10000, description: "gate-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 10000 }], amountCents: 10000, description: "gate-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -286,7 +286,7 @@ const toolTurns = (call: ChatCall) =>
 // Regression: "snehith owes full" (no number at all) produced a silent 10x rewrite.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 5000, description: "unlicensed-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 5000 }], amountCents: 5000, description: "unlicensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -302,7 +302,7 @@ const toolTurns = (call: ChatCall) =>
 // The common repair path must stay friction-free.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 200000, description: "licensed-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 200000 }], amountCents: 200000, description: "licensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -318,7 +318,7 @@ const toolTurns = (call: ChatCall) =>
 // ---- 18. Indian shorthand counts as stated: "make it 1.2k" licenses 1200 ----
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: SNEH, amountCents: 50000, description: "shorthand-edit-test",
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000, description: "shorthand-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -336,7 +336,7 @@ const toolTurns = (call: ChatCall) =>
 // shows the resulting shares so a false claim would be visible.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: RAVI, amountCents: 60000, description: "matrimony",
+    groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "matrimony",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -357,7 +357,7 @@ const toolTurns = (call: ChatCall) =>
 // The old failure wrote the request into the label; that must leave shares alone.
 {
   const rec = ledger.addExpense({
-    groupJid: G, payerJid: RAVI, amountCents: 40000, description: "dinner",
+    groupJid: G, payers: [{ userJid: RAVI, paidCents: 40000 }], amountCents: 40000, description: "dinner",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
   });
   const mock = new MockAdapter([
@@ -368,6 +368,364 @@ const toolTurns = (call: ChatCall) =>
   const after = ledger.getExpense(rec.id)!;
   assert.equal(after.splits.length, 2, "a label change must not touch the split");
   assert.equal(after.splits[0].shareCents, 20000, "shares stay 50/50");
+}
+
+// ---- 21. multi-payer add through the tool surface ----
+{
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      amount: 1757, description: "odyssey tickets",
+      payers: [{ name: "Snehith", amount: 1087 }, { name: "Ravi", amount: 670 }],
+      participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  const res = await runAgent("odyssey tickets 1757, I paid 1087 and ravi paid 670",
+    promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "1757 is stated, so no confirmation is needed");
+  const rec = ledger.getExpense(res!.txRef!.id)!;
+  assert.equal(rec.payers.length, 2);
+  assert.equal(rec.amountCents, 175700);
+  assert.ok(res?.reply?.includes("+"), `breakdown should show both payers: ${res?.reply}`);
+}
+
+// ---- 21b. add_expense with payers but NO amount field at all → total is derived ----
+// Regression: buildIntent used to reject any call missing `amount`, even though
+// Task 2 made AddExpenseIntent.amount optional specifically so the total could
+// come from `payers`. That made the derived-total path unreachable through the
+// agent — the only path real users have.
+{
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      description: "derived-total tickets",
+      payers: [{ name: "Snehith", amount: 300 }, { name: "Ravi", amount: 200 }],
+      participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  const res = await runAgent("snehith paid 300 and ravi paid 200 for tickets",
+    promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined, "no guard should reject the amount-less shape");
+  assert.ok(res?.txRef, `expected a write, got: ${JSON.stringify(res)}`);
+  const rec = ledger.getExpense(res!.txRef!.id)!;
+  assert.equal(rec.payers.length, 2);
+  assert.equal(rec.amountCents, 50000, "total must be derived from the payers, 300+200");
+}
+
+// ---- 22. the safety brake still fires on a DERIVED total ----
+// Regression: amountOf() read intent.amount, which is undefined when the
+// total comes from the payers — both brakes would have silently skipped.
+{
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      description: "huge-derived", payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }],
+      participants: "all", splitMode: "equal" } }]),
+  ]);
+  const res = await runAgent("we paid 90000 each", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "add_expense",
+    "a derived total over the ceiling must still ask");
+  assert.ok(res?.reply?.includes("unusually large"));
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+}
+
+// ---- 23. editing the payer set through the tool surface ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "tool-repayer",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
+    end(),
+  ]);
+  await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.payers.length, 2);
+  assert.equal(after.amountCents, 60000, "total must stay ₹600 (400+200), not drift");
+  const snehPaid = after.payers.find((p) => p.userJid === SNEH)?.paidCents;
+  const raviPaid = after.payers.find((p) => p.userJid === RAVI)?.paidCents;
+  assert.equal(snehPaid, 40000, "Snehith must be recorded as paying exactly ₹400");
+  assert.equal(raviPaid, 20000, "Ravi must be recorded as paying exactly ₹200");
+}
+
+// ---- 24. edit_entry's benign no-op clarify must not read as a tool error ----
+// Regression: Task 3 made this no-op set `error: true` on the ExecResult purely
+// so Service.execute's write-audit gate would skip it (nothing was written).
+// executeTool read that flag literally and turned it into `isError: true` on
+// the ToolOutcome — so the model (and both provider adapters: Anthropic's
+// is_error block, OpenAI's "ERROR: " prefix) was told the tool call FAILED,
+// when really it's just a clarifying question. Distinguished structurally via
+// ExecResult.noop (fix round 2) rather than by sniffing the reply text for a
+// ⚠️ prefix — a future non-⚠️-prefixed genuine error would otherwise have
+// been silently reported to the model as a SUCCESS.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000, description: "noop-edit-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}` } }]),
+    (call) => {
+      const r = toolTurns(call)[0].results[0];
+      assert.notEqual(r.isError, true, "a clarifying question must not be reported as a tool error");
+      assert.ok(r.content.includes("What should I change"), `unexpected content: ${r.content}`);
+      return end("What should I change it to?");
+    },
+  ]);
+  const res = await runAgent("edit that", promptCtx, execCtx, deps(mock));
+  assert.equal(ledger.history(G, 200).length, before, "a no-op edit must not write anything");
+  assert.ok(res?.reply?.includes("What should I change"));
+}
+
+// ---- 25. brake 2, fix round 2: the DERIVED total is not enough — a
+// separately-stated `newAmount` must ITSELF be licensed ----
+// Regression (fix round 1): `licensed` only ever inspected the payer
+// amounts, never `intent.amount`. So a model could send every payer amount
+// correctly (each individually stated) alongside a completely invented
+// `newAmount`, and the brake would wave it through because it never looked
+// at the total at all.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-total-not-licensed",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "newAmount 800 never appears in the message — must ask even though every payer amount is individually stated");
+  assert.ok(res?.reply?.includes("didn't mention"), `unexpected question: ${res?.reply}`);
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000, "the entry must be untouched");
+}
+
+// ---- 26. brake 2: the coordinator's literal exploit — invented total +
+// a re-used payer amount ----
+// message : "actually snehith paid 400 and ravi 200"   <- never says 800
+// call    : edit_entry { newAmount: 800, newPayers: [{Snehith,400},{Ravi,400}] }
+// Before fix round 2 this silently rewrote e<id> from ₹600 to ₹800.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-exploit-regression",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "the exploit must now ask, not write");
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000, "e<id> must stay ₹600, not become ₹800");
+}
+
+// ---- 27. brake 2: occurrence counting — one stated "400" licenses exactly
+// ONE payer entry of 400, not two ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-occurrence-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 400", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "the message states 400 once — it must not license two payer entries of 400");
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+}
+
+// ---- 28. brake 2: a payer amount the message never states at all must ask ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "brake2-unstated-payer-test",
+    createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
+      newPayers: [{ name: "Snehith", amount: 600 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid, not ravi", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "600 is never stated in the message — must ask even though it happens to match the old total");
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+}
+
+// ---- 29. brake 1 (ceiling): a small STATED amount paired with huge payer
+// entries must not slip under the ceiling ----
+// Regression: the ceiling used amountOf(), which prefers a stated `amount`
+// over the payers' derived sum — so `amount: 100` with payers summing to
+// ₹1,80,000 sailed straight past the ₹1,00,000 ceiling.
+{
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      amount: 100, description: "ceiling-max-test",
+      payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }],
+      participants: "all", splitMode: "equal" } }]),
+  ]);
+  const res = await runAgent("small stated total but huge payers", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "add_expense",
+    "a small stated amount with huge payer entries must still hit the ceiling");
+  assert.ok(res?.reply?.includes("unusually large"));
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+}
+
+// ---- 30. malformed payers on add_expense must be a hard error, not a
+// silent single-payer misattribution ----
+// Regression: buildIntent treated "payers array present but one entry
+// invalid" the same as "no payers at all", falling back to `payer` and
+// recording the WHOLE amount against one person while reporting ok:true.
+//
+// The tool-result claims below are captured into a variable INSIDE the
+// mock's callback and asserted AFTER runAgent returns, not inline in the
+// callback. A throw inside a MockAdapter script step happens while
+// runAgent is awaiting deps.adapter.chat(), which runAgent's own
+// try/catch swallows (converting it into a generic "something went
+// wrong" closing message) — so an assert.* inside the callback can never
+// fail this suite; only its side effects (a captured value, a write that
+// did or didn't happen) can be checked afterward.
+{
+  const before = ledger.history(G, 200).length;
+  let toolResult: { id: string; content: string; isError?: boolean } | undefined;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "add_expense", input: {
+      amount: 1757, description: "malformed-payers-test", payer: "Snehith",
+      payers: [{ name: "Snehith", amount: 1087 }, { name: "Ravi", amount: 0 }],
+      participants: "all", splitMode: "equal" } }]),
+    (call) => {
+      toolResult = toolTurns(call)[0].results[0];
+      return end("Could you tell me exactly what each person paid?");
+    },
+  ]);
+  await runAgent("odyssey tickets 1757, I paid 1087 and ravi paid 0??", promptCtx, execCtx, deps(mock));
+  assert.equal(toolResult?.isError, true,
+    "a payers entry with a non-positive amount must be a hard error, not a silent single-payer fallback");
+  assert.ok(toolResult?.content.includes("positive amount"), `unexpected content: ${toolResult?.content}`);
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written on a malformed payers array");
+}
+
+// ---- 31. malformed newPayers on edit_entry must also be a hard error — not
+// silently dropped while another stated change in the SAME call still applies ----
+// A call with only bad `newPayers` and nothing else coincidentally lands in
+// the pre-existing "nothing to change" no-op (harmless). Pairing it with a
+// second stated field (newDescription) is what actually exposes the bug:
+// without the guard, the description change alone would go through while
+// the payer correction is silently dropped — success reported, entry wrong.
+// Same capture-then-assert structure as test 30, for the same reason.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "malformed-newpayers-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  let toolResult: { id: string; content: string; isError?: boolean } | undefined;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
+      newDescription: "trip tickets",
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: -1 }] } }]),
+    (call) => {
+      toolResult = toolTurns(call)[0].results[0];
+      return end();
+    },
+  ]);
+  await runAgent("actually snehith paid 400 and ravi -1 oops, and relabel it trip tickets", promptCtx, execCtx, deps(mock));
+  assert.equal(toolResult?.isError, true,
+    "a malformed newPayers array must error outright, not silently apply the OTHER stated change while dropping the payer correction");
+  assert.ok(toolResult?.content.includes("positive amount"), `unexpected content: ${toolResult?.content}`);
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.payers.length, 1, "the original single payer must be untouched");
+  assert.equal(after.amountCents, 60000);
+  assert.equal(after.description, "malformed-newpayers-test", "the description must NOT change either — the whole call must be refused");
+}
+
+// ---- 32. brake 2, IMPORTANT-1 fix: an exactly-consistent multi-payer edit
+// (newAmount + newPayers where the payers sum to newAmount) writes without
+// asking, even though the total itself was never separately restated ----
+// Regression: requiring a SEPARATE stated occurrence for `intent.amount`
+// meant the flagship "I paid X and they paid Y, total Z" edit was
+// re-blocked whenever the model (correctly, per the tool schema and
+// prompt) also supplied newAmount. Fixed by treating `intent.amount` as
+// licensed when it arithmetically equals the payers' total — pure
+// arithmetic over numbers that already each passed their own occurrence
+// check, so it cannot reopen test 26's exploit (proved directly below).
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-consistent-total-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 600,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
+    end(),
+  ]);
+  const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm, undefined,
+    "an exactly-consistent newAmount (600 = 400+200) must not be re-blocked just because 600 itself isn't restated");
+  const after = ledger.getExpense(rec.id)!;
+  assert.equal(after.amountCents, 60000);
+  assert.equal(after.payers.find((p) => p.userJid === SNEH)?.paidCents, 40000);
+  assert.equal(after.payers.find((p) => p.userJid === RAVI)?.paidCents, 20000);
+}
+
+// ---- 33. the IMPORTANT-1 fix cannot reopen test 26's exploit: re-verify
+// directly with the arithmetic-equality path now live ----
+// {newAmount:800, newPayers:[{Snehith,400},{Ravi,400}]} against a message
+// that states 400 and 200 (never 800). Note 400+400 DOES equal newAmount
+// (800) arithmetically — so if the equality shortcut ran unconditionally,
+// this would sail through. It doesn't, because the per-payer occurrence
+// check runs first and unconditionally, independent of the total: Ravi's
+// second 400 can never be licensed (the message says "400" only once), so
+// `licensed` is already false before the arithmetic-equality branch is
+// even reached. Same case as test 26; re-asserted here explicitly against
+// the new code to make the non-bypass reasoning checkable on its own.
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-exploit-still-blocked",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const before = ledger.history(G, 200).length;
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
+      newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "800 = 400+400 arithmetically, but Ravi's 400 can never be individually licensed — must still ask");
+  assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000);
+}
+
+// ---- T2: the `payers.length > 1` qualifier in brake 2's arithmetic-equality
+// shortcut (src/ai/tools.ts, licensed check) must still ask when there is
+// exactly ONE payer, even though newAmount equals that sole payer's amount
+// and the number is stated only ONCE. With one payer, "the total" and "that
+// payer's amount" are the same figure, so without the qualifier the
+// occurrence check would be satisfied twice by a single mention — silently
+// re-loosening brake 2 to the weaker "is this number stated anywhere" test.
+// Mutation-proved: deleting `intent.payers.length > 1 &&` from that
+// condition turns this red — see final-fix-report.md. ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 90000 }], amountCents: 90000, description: "t2-single-payer-qualifier-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900,
+      newPayers: [{ name: "Snehith", amount: 900 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 900", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "a single payer whose amount equals newAmount, stated only once, must still ask — not be double-licensed by one occurrence");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 90000, "nothing may change before confirmation");
+  assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 90000);
 }
 
 console.log("✅ all agent tests passed");

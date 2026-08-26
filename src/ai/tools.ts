@@ -30,9 +30,26 @@ export const AGENT_TOOLS: ToolDef[] = [
     schema: {
       type: "object",
       properties: {
-        amount: { type: "number", description: "Total amount in plain currency units, decimals preserved exactly" },
+        amount: {
+          type: "number",
+          description:
+            "Total amount in plain currency units, decimals preserved exactly. May be omitted when `payers` states what each person paid — the total is derived from them.",
+        },
         description: { type: "string", description: "Short label, e.g. 'dinner'" },
         payer: person("'me' if the sender paid, else the name EXACTLY as the user wrote it — never substitute 'me' for a named payer"),
+        payers: {
+          type: "array",
+          description:
+            "ONLY when more than one person paid this one expense. One entry per payer with the exact amount THEY paid; the amounts must add up to the total. If a single person paid, omit this and use `payer`. Never guess an amount — if the message doesn't say who paid what, ask.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "The payer, exactly as the user wrote it" },
+              amount: { type: "number", description: "What this person paid, in plain currency units" },
+            },
+            required: ["name", "amount"],
+          },
+        },
         participants: {
           description: "Names sharing the cost, or 'all' for the whole group. Include the payer unless the user says otherwise.",
           anyOf: [{ type: "array", items: { type: "string" } }, { type: "string", enum: ["all"] }],
@@ -57,7 +74,12 @@ export const AGENT_TOOLS: ToolDef[] = [
           },
         },
       },
-      required: ["amount", "description"],
+      // `amount` is intentionally NOT required: when several people paid
+      // (see `payers`), the total is derived from what they each paid —
+      // requiring `amount` here would push the model to invent one to
+      // satisfy the schema. buildIntent rejects the call only when BOTH
+      // `amount` and `payers` are missing.
+      required: ["description"],
     },
   },
   {
@@ -117,6 +139,18 @@ export const AGENT_TOOLS: ToolDef[] = [
         newAmount: { type: "number", description: "Corrected total, in plain currency units" },
         newDescription: { type: "string", description: "Corrected label" },
         newPayer: person("Expenses: who actually paid, if that was wrong"),
+        newPayers: {
+          type: "array",
+          description: "Expenses: the CORRECTED set of payers — replaces all of them. One entry per payer with the exact amount THEY paid; the amounts must add up to the total. Never guess an amount — if the message doesn't say what someone paid, ask.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "The payer, exactly as the user wrote it" },
+              amount: { type: "number", description: "What this person paid, in plain currency units" },
+            },
+            required: ["name", "amount"],
+          },
+        },
         participants: {
           description:
             "Expenses: the CORRECTED set of people sharing this expense, or 'all'. Use for 'shouldn't be split', 'only me and Ravi', 'X owes the whole thing' — for one person, pass just that one name.",
@@ -214,12 +248,30 @@ const WRITE_TOOLS = new Set([
 
 const err = (msg: string): ToolOutcome => ({ content: msg, isError: true });
 
+const toCents = (n: number) => Math.round(n * 100);
+
+/**
+ * Σ of a multi-payer intent's payer amounts, in cents — summed as integers
+ * so this is not the one place in the codebase that adds money as floats.
+ * undefined when the intent has no `payers` (or isn't a type that can).
+ */
+function payersTotalCents(intent: Intent): number | undefined {
+  if ((intent.type !== "add_expense" && intent.type !== "edit_entry") || !intent.payers?.length) return undefined;
+  return intent.payers.reduce((a, p) => a + toCents(p.amount), 0);
+}
+
 /** The money figure a write carries, if any — what the safety brakes act on. */
 function amountOf(intent: Intent): number | undefined {
   switch (intent.type) {
     case "add_expense":
+    case "edit_entry": {
+      // The effective total: what was stated, else what the payers add up to.
+      // Reading intent.amount alone would leave both brakes below silently
+      // skipped whenever the total is derived from `payers`.
+      const derivedCents = payersTotalCents(intent);
+      return intent.amount ?? (derivedCents !== undefined ? derivedCents / 100 : undefined);
+    }
     case "settle":
-    case "edit_entry":
       return intent.amount;
     default:
       // settle_all carries no amount by design: its transfers are computed from
@@ -230,22 +282,33 @@ function amountOf(intent: Intent): number | undefined {
 
 /**
  * Every money figure the sender's own message actually states, with Indian
- * shorthand expanded ("1.2k" → 1200, "5cr" → 5,00,00,000). Used to tell an
- * explicit correction from a number the model made up.
+ * shorthand expanded ("1.2k" → 1200, "5cr" → 5,00,00,000), counted by how
+ * many times each value appears. Occurrence counts — not mere membership —
+ * matter: one stated "400" must license exactly one payer entry of 400, not
+ * an unbounded number of them (see `license` below).
  */
-function statedAmounts(text: string): Set<number> {
-  const out = new Set<number>();
+function statedAmounts(text: string): Map<number, number> {
+  const out = new Map<number, number>();
+  const bump = (n: number) => out.set(n, (out.get(n) ?? 0) + 1);
   for (const m of text.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(cr(?:ore)?s?|lakhs?|lacs?|[klm])?/gi)) {
     const base = Number(m[1].replace(/,/g, ""));
     if (!Number.isFinite(base)) continue;
-    out.add(base);
+    bump(base);
     const suffix = (m[2] ?? "").toLowerCase();
-    if (suffix.startsWith("cr")) out.add(base * 1e7);
-    else if (suffix.startsWith("la") || suffix === "l") out.add(base * 1e5); // lakh/lac/l
-    else if (suffix === "k") out.add(base * 1e3);
-    else if (suffix === "m") out.add(base * 1e6);
+    if (suffix.startsWith("cr")) bump(base * 1e7);
+    else if (suffix.startsWith("la") || suffix === "l") bump(base * 1e5); // lakh/lac/l
+    else if (suffix === "k") bump(base * 1e3);
+    else if (suffix === "m") bump(base * 1e6);
   }
   return out;
+}
+
+/** Consume one occurrence of `n` from `counts` (in place); false if none remain. */
+function license(counts: Map<number, number>, n: number): boolean {
+  const c = counts.get(n) ?? 0;
+  if (c <= 0) return false;
+  counts.set(n, c - 1);
+  return true;
 }
 
 function num(v: unknown): number | undefined {
@@ -271,18 +334,52 @@ function normalizeItems(raw: unknown): { amount: number; people: string[] | "all
   return items;
 }
 
+/** Payer entries from the model: one name + one amount each, all positive. */
+function normalizePayers(raw: unknown): { name: string; amount: number }[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: { name: string; amount: number }[] = [];
+  for (const p of raw as Record<string, unknown>[]) {
+    const amount = num(p?.amount);
+    const name = p?.name ? String(p.name).trim() : "";
+    if (!amount || !name) return undefined; // one bad entry → distrust all
+    out.push({ name, amount });
+  }
+  return out;
+}
+
+/**
+ * A `payers` (or `newPayers`) array the model sent that fails validation
+ * (bad name, non-positive/missing amount) must not be silently treated the
+ * same as "no payers given" — that would fall back to the single-`payer`
+ * path and record the WHOLE amount against one person, reporting success
+ * while quietly misattributing every other stated payer's share.
+ */
+function invalidPayersError(raw: unknown): string | undefined {
+  return Array.isArray(raw) && raw.length > 0 && !normalizePayers(raw)
+    ? "payers entries each need a name and a positive amount"
+    : undefined;
+}
+
 /** Build the Intent for a tool call, or an error message when the input is invalid. */
 function buildIntent(name: string, a: Record<string, unknown>): Intent | string {
   const gn = a.groupName ? String(a.groupName) : undefined;
   switch (name) {
     case "add_expense": {
+      const badPayers = invalidPayersError(a.payers);
+      if (badPayers) return badPayers;
       const amount = num(a.amount);
-      if (!amount) return "invalid amount — must be a positive number";
+      const payers = normalizePayers(a.payers);
+      // A total can be stated directly (`amount`) OR derived from what each
+      // payer paid (`payers`) — Task 2 made `amount` optional on the intent
+      // for exactly this. Reject only when NEITHER is present; when `amount`
+      // is absent, pass it through as undefined so the service derives it.
+      if (amount === undefined && !payers) return "invalid amount — must be a positive number, or supply payers";
       return {
         type: "add_expense",
         amount,
         description: String(a.description ?? "expense").slice(0, 100),
         payer: String(a.payer ?? "me"),
+        payers,
         participants:
           a.participants === "all" ||
           (Array.isArray(a.participants) && a.participants.length === 1 && a.participants[0] === "all")
@@ -331,13 +428,16 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
       return { type: "undo", groupName: gn };
     case "delete_entry":
       return { type: "delete_entry", ref: a.ref ? String(a.ref) : undefined, groupName: gn };
-    case "edit_entry":
+    case "edit_entry": {
+      const badPayers = invalidPayersError(a.newPayers);
+      if (badPayers) return badPayers;
       return {
         type: "edit_entry",
         ref: a.ref ? String(a.ref) : undefined,
         amount: num(a.newAmount),
         description: a.newDescription ? String(a.newDescription).slice(0, 100) : undefined,
         payer: a.newPayer ? String(a.newPayer) : undefined,
+        payers: normalizePayers(a.newPayers),
         participants:
           a.participants === "all" ||
           (Array.isArray(a.participants) && a.participants.length === 1 && a.participants[0] === "all")
@@ -352,6 +452,7 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
         to: a.newTo ? String(a.newTo) : undefined,
         groupName: gn,
       };
+    }
     case "remind":
       return { type: "remind", groupName: gn };
     case "web_ledger":
@@ -409,24 +510,61 @@ export async function executeTool(
   // Sanity brakes. Neither one writes anything until the sender confirms.
   const amount = amountOf(intent);
   if (amount !== undefined) {
-    // 1. Amounts this large are usually a misread or a hallucination.
-    if (amount > config.maxAmount) {
-      const q = `⚠️ That's ${fmtMoney(Math.round(amount * 100))} — unusually large. Reply *yes* to record it, or rephrase.`;
+    // 1. Amounts this large are usually a misread or a hallucination. When
+    //    `payers` are present, gate on the LARGER of the stated total and
+    //    what the payers add up to — a small stated `amount` paired with
+    //    huge payer entries must not be able to slip under the ceiling
+    //    (they'd otherwise only be caught later, and less gracefully, by
+    //    resolvePayers' sum-mismatch error).
+    const derivedCents = payersTotalCents(intent);
+    const ceilingAmount = derivedCents !== undefined ? Math.max(amount, derivedCents / 100) : amount;
+    if (ceilingAmount > config.maxAmount) {
+      const q = `⚠️ That's ${fmtMoney(Math.round(ceilingAmount * 100))} — unusually large. Reply *yes* to record it, or rephrase.`;
       return {
-        content: `amount ${amount} exceeds the safety threshold — the user has been asked to confirm; nothing was recorded`,
+        content: `amount ${ceilingAmount} exceeds the safety threshold — the user has been asked to confirm; nothing was recorded`,
         needsConfirm: { intent, question: q },
       };
     }
     // 2. An amount on an EDIT that the sender never actually said is the model
     //    inventing a figure for an entry they already agreed to — how a confirmed
     //    ₹5cr silently became ₹50cr in production. Corrections that name their
-    //    number ("it was 200 not 2000") pass straight through.
-    if (intent.type === "edit_entry" && !statedAmounts(tctx.userText).has(amount)) {
-      const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
-      return {
-        content: `the sender's message states no such amount (${amount}) — asked them to confirm; nothing was changed`,
-        needsConfirm: { intent, question: q },
-      };
+    //    number ("it was 200 not 2000") pass straight through. With `payers`,
+    //    EVERY payer amount must be individually licensed by an occurrence in
+    //    the message — one stated "400" licenses exactly one payer of 400,
+    //    not two ([400, 400] against a message saying "400 … 200" is NOT
+    //    licensed). If a total is ALSO stated (newAmount alongside newPayers),
+    //    it's licensed either by its own separate occurrence, OR — for TWO OR
+    //    MORE payers only — by being arithmetically equal to the (already,
+    //    individually licensed) payers' total. That's pure arithmetic over
+    //    numbers each already passed their own occurrence check, so it cannot
+    //    reopen the exploit: [400,400] against "400 … 200" still fails at the
+    //    per-payer check (400 can't license twice) regardless of what
+    //    newAmount is. Restricted to 2+ payers deliberately: with exactly one
+    //    payer, "the total" and "that payer's amount" are the SAME number, so
+    //    the equality would hold trivially and let one stated figure silently
+    //    stand in for BOTH claims — that's the inherent occurrence-counting
+    //    limit the reviewer flagged as fine-as-is, not something to loosen.
+    if (intent.type === "edit_entry") {
+      const stated = statedAmounts(tctx.userText);
+      const licensed = intent.payers?.length
+        ? intent.payers.every((p) => license(stated, p.amount)) &&
+          (intent.amount === undefined ||
+            // `payers.length > 1` is load-bearing, not decorative: with a
+            // single payer, newAmount and that payer's amount are the same
+            // number, so dropping this qualifier would let the equality
+            // hold trivially and re-license a total that was only ever
+            // stated once (already consumed by the per-payer check above).
+            // Covered by the single-payer test in agent.test.ts.
+            (intent.payers.length > 1 && toCents(intent.amount) === payersTotalCents(intent)) ||
+            license(stated, intent.amount))
+        : license(stated, amount);
+      if (!licensed) {
+        const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
+        return {
+          content: `the sender's message states no such amount (${amount}) — asked them to confirm; nothing was changed`,
+          needsConfirm: { intent, question: q },
+        };
+      }
     }
   }
 
@@ -442,6 +580,17 @@ export async function executeTool(
         question: result.reply ?? `Who is "${result.clarify.ref}"?`,
       },
     };
+  }
+  if (result.noop) {
+    // editEntry's benign "what should I change it to?" no-op (Task 3) sets
+    // BOTH `error: true` (existing tests pin this, and it's what keeps
+    // Service.execute's write-audit gate from logging a false [write]) and
+    // `noop: true` — the structural signal, not a guess from the reply
+    // text, that this isn't a failure. Surface it as ordinary tool content
+    // so the model relays the question instead of reporting a failed call.
+    // (Anthropic rejects an empty tool_result content block, hence the
+    // fallback text.)
+    return { content: result.reply || "Nothing to change yet — ask the user what they'd like to update." };
   }
   if (result.error) return err(result.reply ?? "failed");
 

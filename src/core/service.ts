@@ -1,4 +1,5 @@
-import type { Ledger, SplitSpec } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
+import { fmtMoney } from "./ledger.js";
 import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
@@ -27,6 +28,22 @@ export interface ExecResult {
   txRef?: { kind: "expense" | "settlement"; id: number };
   /** The intent failed (reply carries the ⚠️ message). Lets callers distinguish failure from confirmation. */
   error?: boolean;
+  /**
+   * Set on editEntry's benign "what should I change it to?" no-op: nothing
+   * was written, but it is NOT a failure — just a clarifying question. Kept
+   * separate from `error` (which stays true too, so the write-audit gate
+   * below needs no other change) specifically so callers like tools.ts have
+   * a structural way to tell "genuine failure" apart from "nothing to do
+   * yet, ask" without guessing from the reply text (e.g. an ⚠️ prefix).
+   */
+  noop?: boolean;
+  /**
+   * The effective, resolved total for a write (in cents) — set by
+   * add_expense/settle/edit_entry so the `[write]` audit line can always
+   * carry an amount, even when the intent itself never stated one (e.g. a
+   * total derived from several payers).
+   */
+  amountCents?: number;
 }
 
 const toCents = (amount: number) => Math.round(amount * 100);
@@ -42,15 +59,20 @@ const WRITE_INTENTS = new Set<Intent["type"]>([
   "set_alias",
 ]);
 
-/** The money/label detail worth keeping in the write log, per intent kind. */
-function describeWrite(intent: Intent): string {
+/**
+ * The money/label detail worth keeping in the write log, per intent kind.
+ * Prefers the write's own resolved `amountCents` (known at write time, e.g.
+ * a total derived from several payers) over `intent.amount` (which may be
+ * absent or, in principle, stale).
+ */
+function describeWrite(intent: Intent, result: ExecResult): string {
   switch (intent.type) {
     case "add_expense":
-      return ` ${fmtMoney(toCents(intent.amount))} "${intent.description}"`;
+      return `${result.amountCents !== undefined ? ` ${fmtMoney(result.amountCents)}` : ""} "${intent.description}"`;
     case "settle":
-      return ` ${fmtMoney(toCents(intent.amount))} ${intent.from}→${intent.to}`;
+      return ` ${fmtMoney(result.amountCents ?? toCents(intent.amount))} ${intent.from}→${intent.to}`;
     case "edit_entry":
-      return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
+      return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(result.amountCents ?? toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
     case "delete_entry":
       return intent.ref ? ` ${intent.ref}` : "";
     case "set_alias":
@@ -60,11 +82,7 @@ function describeWrite(intent: Intent): string {
   }
 }
 
-export function fmtMoney(cents: number, cur = config.currency): string {
-  const v = Math.abs(cents) / 100;
-  const s = Number.isInteger(v) ? v.toLocaleString("en-IN") : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return `${cur}${s}`;
-}
+export { fmtMoney } from "./ledger.js";
 
 export class Service {
   constructor(private ledger: Ledger) {}
@@ -75,12 +93,16 @@ export class Service {
     // "yes" confirmation, which bypasses the agent loop and so logged nothing at
     // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
     // we can never reconstruct afterwards.
-    if (WRITE_INTENTS.has(intent.type) && !result.error && !result.clarify) {
+    // `!result.noop` is redundant today — `noop: true` is only ever set
+    // alongside `error: true`, so `!result.error` already excludes it — but
+    // both are checked explicitly so this stays correct if a future noop
+    // path ever sets `noop` without `error`.
+    if (WRITE_INTENTS.has(intent.type) && !result.error && !result.noop && !result.clarify) {
       const ref = result.txRef
         ? `${result.txRef.kind === "expense" ? "e" : "s"}${result.txRef.id}`
         : "—";
       console.log(
-        `[write] ${ref} ${intent.type}${describeWrite(intent)} by ${this.ledger.displayName(ctx.senderJid)}` +
+        `[write] ${ref} ${intent.type}${describeWrite(intent, result)} by ${this.ledger.displayName(ctx.senderJid)}` +
           (ctx.isGroup ? "" : " (via DM)")
       );
     }
@@ -206,18 +228,55 @@ export class Service {
     );
   }
 
+  /**
+   * Turn stated payers into resolved payments and settle the total.
+   * Every name resolves BEFORE anything is written, so an unknown one
+   * aborts the whole expense as a clarify rather than half-applying it.
+   */
+  private resolvePayers(
+    stated: { name: string; amount: number }[],
+    statedTotal: number | undefined,
+    groupJid: string,
+    ctx: ExecContext
+  ): { payers: PayerSpec[]; amountCents: number } {
+    const byJid = new Map<string, number>();
+    for (const p of stated) {
+      const cents = toCents(p.amount);
+      if (cents <= 0) throw new Error(`${p.name} can't have paid ${fmtMoney(cents)}.`);
+      const jid = this.resolve(p.name, groupJid, ctx);
+      byJid.set(jid, (byJid.get(jid) ?? 0) + cents); // same person twice → sum
+    }
+    const payers = [...byJid].map(([userJid, paidCents]) => ({ userJid, paidCents }));
+    const paid = payers.reduce((a, p) => a + p.paidCents, 0);
+    if (statedTotal !== undefined) {
+      const total = toCents(statedTotal);
+      if (paid !== total)
+        throw new Error(
+          `Those payments add up to ${fmtMoney(paid)}, not ${fmtMoney(total)} — which is right?`
+        );
+      return { payers, amountCents: total };
+    }
+    return { payers, amountCents: paid };
+  }
+
   private addExpense(intent: AddExpenseIntent, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(intent.groupName, ctx);
     const members = this.roster(group.jid);
     const resolve = (ref: string) => this.resolve(ref, group.jid, ctx);
 
-    const payerJid = resolve(intent.payer || "me");
+    const multi = intent.payers?.length
+      ? this.resolvePayers(intent.payers, intent.amount, group.jid, ctx)
+      : undefined;
+    const payers: PayerSpec[] = multi
+      ? multi.payers
+      : [{ userJid: resolve(intent.payer || "me"), paidCents: 0 }]; // filled in below
 
     // Bill photos with item allocations: the LLM read the items; we do the
     // math. Per-person pre-tax weights → the grand total (incl. taxes) is
     // distributed proportionally and exactly by weightedShares.
     if (intent.items?.length) {
-      const amountCents = toCents(intent.amount);
+      const amountCents = multi ? multi.amountCents : toCents(intent.amount!);
+      if (!multi) payers[0].paidCents = amountCents;
       // Trust gate: the model reports both line items and the printed subtotal.
       // If its own numbers disagree, the reading is unreliable — refuse to log.
       const itemsSumCheck = intent.items.reduce((a, i) => a + toCents(i.amount), 0);
@@ -226,7 +285,13 @@ export class Service {
         const tolerance = Math.max(500, Math.round(subCents * 0.01)); // ₹5 or 1%
         if (Math.abs(itemsSumCheck - subCents) > tolerance)
           throw new Error(
-            `I couldn't read the bill reliably (items I read total ${fmtMoney(itemsSumCheck)} but the printed subtotal is ${fmtMoney(subCents)}). Nothing logged — try a clearer photo, or type it, e.g. "paid ${intent.amount} for dinner, split all".`
+            // `intent.amount` is optional (Task 2 derives it from `payers`
+            // when absent) and must never be interpolated raw here — use the
+            // already-resolved `amountCents` instead, converted back to plain
+            // units (not rounded, so a single-payer decimal amount still
+            // reads exactly as the sender typed it) in the same plain-units
+            // style as every other typed-command example in this file.
+            `I couldn't read the bill reliably (items I read total ${fmtMoney(itemsSumCheck)} but the printed subtotal is ${fmtMoney(subCents)}). Nothing logged — try a clearer photo, or type it, e.g. "paid ${amountCents / 100} for dinner, split all".`
           );
         // Total triangle: printed subtotal + printed charges must reach the
         // claimed grand total, or the model misread one of them.
@@ -256,7 +321,7 @@ export class Service {
       const shares = weightedShares(amountCents, parts.map((j) => weights.get(j)!));
       const rec = this.ledger.addExpense({
         groupJid: group.jid,
-        payerJid,
+        payers,
         amountCents,
         description: intent.description,
         createdBy: ctx.senderJid,
@@ -267,12 +332,13 @@ export class Service {
         .join(", ");
       return {
         reply:
-          `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+          `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
           `↳ ${perLine}\n` +
           (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
           `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
           (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
         txRef: { kind: "expense", id: rec.id },
+        amountCents,
       };
     }
 
@@ -292,7 +358,8 @@ export class Service {
     }
     if (participants.length === 0) throw new Error("Nobody left to split with!");
 
-    const amountCents = toCents(intent.amount);
+    const amountCents = multi ? multi.amountCents : toCents(intent.amount!);
+    if (!multi) payers[0].paidCents = amountCents;
     const values =
       intent.splitMode === "exact"
         ? intent.values?.map(toCents)
@@ -300,7 +367,7 @@ export class Service {
 
     const rec = this.ledger.addExpense({
       groupJid: group.jid,
-      payerJid,
+      payers,
       amountCents,
       description: intent.description,
       createdBy: ctx.senderJid,
@@ -316,12 +383,13 @@ export class Service {
 
     return {
       reply:
-        `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.displayName(payerJid)}\n` +
+        `✅ *${intent.description}* — ${fmtMoney(amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
         `↳ ${splitLine}\n` +
         (intent.breakdown ? `📋 ${intent.breakdown}\n` : "") +
         `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
         (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
       txRef: { kind: "expense", id: rec.id },
+      amountCents,
     };
   }
 
@@ -337,6 +405,7 @@ export class Service {
         `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
         (ctx.isGroup ? "" : ` in *${group.name}*`),
       txRef: { kind: "settlement", id },
+      amountCents,
     };
   }
 
@@ -397,7 +466,7 @@ export class Service {
     const items = [
       ...this.ledger.history(group.jid, limit).map((e) => ({
         at: e.createdAt,
-        line: `💸 ${fmtDate(e.createdAt)} · *${e.description}* ${fmtMoney(e.amountCents)} — paid by ${this.ledger.displayName(e.payerJid)} _(e${e.id})_`,
+        line: `💸 ${fmtDate(e.createdAt)} · *${e.description}* ${fmtMoney(e.amountCents)} — paid by ${this.ledger.payerNames(e.payers)} _(e${e.id})_`,
       })),
       ...this.ledger.settlementHistory(group.jid, limit).map((s) => ({
         at: s.createdAt,
@@ -482,11 +551,18 @@ export class Service {
       intent.splitMode !== undefined ||
       intent.values !== undefined;
     if (
-      !intent.amount && !intent.description && !intent.payer &&
+      !intent.amount && !intent.description && !intent.payer && !intent.payers?.length &&
       !resplit && !intent.from && !intent.to
     )
+      // Not an error the user needs an ⚠️ for — but it wrote nothing, so it
+      // must not be logged as a write either. `error: true` opts out of the
+      // write-audit gate in Service.execute (and is pinned by existing
+      // tests); `noop: true` is the structural signal callers like tools.ts
+      // use to also avoid presenting this to the model as a failed call.
       return {
         reply: 'What should I change it to? e.g. "it was 200", "Ravi paid", or "just me and Anu".',
+        error: true,
+        noop: true,
       };
 
     if (entry.kind === "settlement") {
@@ -507,6 +583,7 @@ export class Service {
       return {
         reply: `✏️ Updated ${tag}: ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)}`,
         txRef: { kind: entry.kind, id: entry.id },
+        amountCents: s.amountCents,
       };
     }
 
@@ -532,10 +609,44 @@ export class Service {
       };
     }
 
+    const rec0 = this.ledger.getExpense(entry.id)!;
+    // Use the EFFECTIVE new amount (stated correction if any, else the
+    // current one) for a stated payer's paidCents — not the pre-edit amount,
+    // or a combined payer+amount edit fails the Σpaid=amount invariant.
+    const newAmount = intent.amount ? toCents(intent.amount) : rec0.amountCents;
+
+    // Compose a stated payer/payers with a stated amount correctly: whichever
+    // payer set the user names must end up owing the NEW total. Order matters
+    // here — `intent.payer`/`intent.payers` must be checked before the
+    // amount-only branch, or a stated amount alongside a stated payer would
+    // change the total but silently leave the OLD payer set in place.
+    let payers: PayerSpec[] | undefined;
+    if (intent.payers?.length) {
+      payers = this.resolvePayers(
+        intent.payers,
+        intent.amount ?? rec0.amountCents / 100,
+        group.jid,
+        ctx
+      ).payers;
+    } else if (intent.payer) {
+      payers = [{ userJid: resolve(intent.payer), paidCents: newAmount }];
+    } else if (intent.amount) {
+      // The total moved but nobody said who paid what now. Fine for a single
+      // payer (they obviously paid the new total); with several payers we'd
+      // be guessing who covers the delta, so refuse instead of inventing it.
+      if (rec0.payers.length === 1) {
+        payers = [{ userJid: rec0.payers[0].userJid, paidCents: newAmount }];
+      } else {
+        throw new Error(
+          `${tag} has ${rec0.payers.length} payers — tell me what each paid now, e.g. "${this.ledger.displayName(rec0.payers[0].userJid)} 1187, ${this.ledger.displayName(rec0.payers[1].userJid)} 670".`
+        );
+      }
+    }
+
     this.ledger.editEntry("expense", entry.id, group.jid, {
       amountCents: intent.amount ? toCents(intent.amount) : undefined,
       description: intent.description,
-      payerJid: intent.payer ? resolve(intent.payer) : undefined,
+      payers,
       split,
     });
 
@@ -547,9 +658,10 @@ export class Service {
       .join(", ");
     return {
       reply:
-        `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.displayName(rec.payerJid)}\n` +
+        `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
         `↳ ${perLine}`,
       txRef: { kind: entry.kind, id: entry.id },
+      amountCents: rec.amountCents,
     };
   }
 

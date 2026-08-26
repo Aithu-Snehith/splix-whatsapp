@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { equalShares, weightedShares, simplifyDebts, type Transfer } from "./simplify.js";
+import { config } from "../config.js";
 
 export interface SplitSpec {
   /** JIDs participating in the split. */
@@ -11,13 +12,24 @@ export interface SplitSpec {
   values?: number[];
 }
 
+export interface PayerSpec {
+  userJid: string;
+  paidCents: number;
+}
+
 export interface ExpenseRecord {
   id: number;
-  payerJid: string;
+  payers: PayerSpec[];
   amountCents: number;
   description: string;
   createdAt: number;
   splits: { userJid: string; shareCents: number }[];
+}
+
+export function fmtMoney(cents: number, cur = config.currency): string {
+  const v = Math.abs(cents) / 100;
+  const s = Number.isInteger(v) ? v.toLocaleString("en-IN") : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${cur}${s}`;
 }
 
 /**
@@ -157,24 +169,50 @@ export class Ledger {
     return row?.name ?? "+" + jid.split("@")[0].split(":")[0];
   }
 
+  /** "Snehith", "Snehith & Arjun", "Snehith +2 others" — for lists and history. */
+  payerNames(payers: PayerSpec[]): string {
+    const names = payers.map((p) => this.displayName(p.userJid));
+    if (names.length === 0) return "someone";
+    if (names.length === 1) return names[0];
+    if (names.length === 2) return `${names[0]} & ${names[1]}`;
+    return `${names[0]} +${names.length - 1} others`;
+  }
+
+  /** "Snehith ₹1,087 + Arjun ₹670" — for confirmations. One payer: just the name. */
+  payerBreakdown(payers: PayerSpec[]): string {
+    if (payers.length <= 1) return this.payerNames(payers);
+    return payers
+      .map((p) => `${this.displayName(p.userJid)} ${fmtMoney(p.paidCents)}`)
+      .join(" + ");
+  }
+
   addExpense(opts: {
     groupJid: string;
-    payerJid: string;
+    payers: PayerSpec[];
     amountCents: number;
     description: string;
     createdBy: string;
     split: SplitSpec;
   }): ExpenseRecord {
+    if (opts.payers.length === 0) throw new Error("An expense needs at least one payer");
+    if (opts.payers.some((p) => p.paidCents <= 0)) throw new Error("Every payer must have paid something");
+    const paid = opts.payers.reduce((a, p) => a + p.paidCents, 0);
+    if (paid !== opts.amountCents)
+      throw new Error(`Payments add up to ${paid / 100} but the expense is ${opts.amountCents / 100}`);
     const { participants } = opts.split;
     const shares = computeShares(opts.amountCents, opts.split);
     const tx = this.db.transaction(() => {
       const info = this.db
         .prepare(
-          `INSERT INTO expenses (group_jid, payer_jid, amount_cents, description, created_by)
-           VALUES (?, ?, ?, ?, ?)`
+          `INSERT INTO expenses (group_jid, amount_cents, description, created_by)
+           VALUES (?, ?, ?, ?)`
         )
-        .run(opts.groupJid, opts.payerJid, opts.amountCents, opts.description, opts.createdBy);
+        .run(opts.groupJid, opts.amountCents, opts.description, opts.createdBy);
       const id = Number(info.lastInsertRowid);
+      const payStmt = this.db.prepare(
+        `INSERT INTO expense_payers (expense_id, user_jid, paid_cents) VALUES (?, ?, ?)`
+      );
+      for (const p of opts.payers) payStmt.run(id, p.userJid, p.paidCents);
       const stmt = this.db.prepare(
         `INSERT INTO expense_splits (expense_id, user_jid, share_cents) VALUES (?, ?, ?)`
       );
@@ -188,19 +226,24 @@ export class Ledger {
   getExpense(id: number): ExpenseRecord | undefined {
     const e = this.db
       .prepare(
-        `SELECT id, payer_jid, amount_cents, description, created_at
+        `SELECT id, amount_cents, description, created_at
          FROM expenses WHERE id = ? AND deleted = 0`
       )
       .get(id) as
-      | { id: number; payer_jid: string; amount_cents: number; description: string; created_at: number }
+      | { id: number; amount_cents: number; description: string; created_at: number }
       | undefined;
     if (!e) return undefined;
+    const payers = this.db
+      .prepare(
+        `SELECT user_jid, paid_cents FROM expense_payers WHERE expense_id = ? ORDER BY paid_cents DESC`
+      )
+      .all(id) as { user_jid: string; paid_cents: number }[];
     const splits = this.db
       .prepare(`SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`)
       .all(id) as { user_jid: string; share_cents: number }[];
     return {
       id: e.id,
-      payerJid: e.payer_jid,
+      payers: payers.map((p) => ({ userJid: p.user_jid, paidCents: p.paid_cents })),
       amountCents: e.amount_cents,
       description: e.description,
       createdAt: e.created_at,
@@ -298,7 +341,7 @@ export class Ledger {
         kind,
         id,
         amountCents: e.amountCents,
-        text: `*${e.description}* (paid by ${this.displayName(e.payerJid)})`,
+        text: `*${e.description}* (paid by ${this.payerNames(e.payers)})`,
       };
     }
     const s = this.getSettlement(id);
@@ -330,7 +373,7 @@ export class Ledger {
       amountCents?: number;
       description?: string;
       /** Expenses: who paid. */
-      payerJid?: string;
+      payers?: PayerSpec[];
       /** Expenses: recompute shares from scratch, instead of rescaling them. */
       split?: SplitSpec;
       /** Settlements: who paid / who received. */
@@ -344,10 +387,41 @@ export class Ledger {
       if (kind === "expense") {
         if (changes.description)
           this.db.prepare(`UPDATE expenses SET description = ? WHERE id = ?`).run(changes.description, id);
-        if (changes.payerJid)
-          this.db.prepare(`UPDATE expenses SET payer_jid = ? WHERE id = ?`).run(changes.payerJid, id);
 
         const amountCents = changes.amountCents ?? entry.amountCents;
+        if (changes.payers) {
+          if (changes.payers.length === 0) throw new Error("An expense needs at least one payer");
+          if (changes.payers.some((p) => p.paidCents <= 0))
+            throw new Error("Every payer must have paid something");
+          const paid = changes.payers.reduce((a, p) => a + p.paidCents, 0);
+          if (paid !== amountCents)
+            throw new Error(`Payments add up to ${paid / 100} but the expense is ${amountCents / 100}`);
+          this.db.prepare(`DELETE FROM expense_payers WHERE expense_id = ?`).run(id);
+          const ins = this.db.prepare(
+            `INSERT INTO expense_payers (expense_id, user_jid, paid_cents) VALUES (?, ?, ?)`
+          );
+          for (const p of changes.payers) ins.run(id, p.userJid, p.paidCents);
+        } else if (changes.amountCents && changes.amountCents !== entry.amountCents) {
+          // Amount-only correction → preserve whatever ratio is already there,
+          // same shape as the split rescale below. For a single payer this
+          // just sets them to the new total (the pre-migration behaviour).
+          const payers = this.db
+            .prepare(`SELECT user_jid AS u, paid_cents AS c FROM expense_payers WHERE expense_id = ?`)
+            .all(id) as { u: string; c: number }[];
+          const factor = changes.amountCents / entry.amountCents;
+          const scaled = payers.map((p) => ({ u: p.u, c: Math.round(p.c * factor) }));
+          const drift = changes.amountCents - scaled.reduce((a, p) => a + p.c, 0);
+          scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          // A payer's row must never end up at zero or below — addExpense
+          // already requires every payer to have paid something positive,
+          // so the rescale can't quietly create a payer who paid nothing.
+          if (scaled.some((p) => p.c <= 0))
+            throw new Error(
+              `${fmtMoney(changes.amountCents)} is too small to divide across ${scaled.length} payers — delete it and re-add with the right amounts.`
+            );
+          const upd = this.db.prepare(`UPDATE expense_payers SET paid_cents = ? WHERE expense_id = ? AND user_jid = ?`);
+          for (const p of scaled) upd.run(p.c, id, p.u);
+        }
         if (changes.split) {
           // Who shares it changed → the old shares mean nothing. Rebuild them
           // through the same math the original split used.
@@ -366,6 +440,13 @@ export class Ledger {
           const scaled = splits.map((s) => ({ u: s.u, c: Math.round(s.c * factor) }));
           const drift = changes.amountCents - scaled.reduce((a, s) => a + s.c, 0);
           scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          // A share may legitimately be zero (equalShares itself produces
+          // zeros when the total is smaller than the participant count) —
+          // only a NEGATIVE share is nonsense money.
+          if (scaled.some((s) => s.c < 0))
+            throw new Error(
+              `${fmtMoney(changes.amountCents)} is too small to divide across ${scaled.length} people — delete it and re-add with the right amounts.`
+            );
           const upd = this.db.prepare(`UPDATE expense_splits SET share_cents = ? WHERE expense_id = ? AND user_jid = ?`);
           for (const s of scaled) upd.run(s.c, id, s.u);
         }
@@ -444,18 +525,15 @@ export class Ledger {
     const bal = new Map<string, number>();
     const add = (jid: string, amt: number) => bal.set(jid, (bal.get(jid) ?? 0) + amt);
     const expenses = this.db
-      .prepare(
-        `SELECT e.id, e.payer_jid, e.amount_cents FROM expenses e
-         WHERE e.group_jid = ? AND e.deleted = 0`
-      )
-      .all(groupJid) as { id: number; payer_jid: string; amount_cents: number }[];
-    const splitStmt = this.db.prepare(
-      `SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`
-    );
+      .prepare(`SELECT e.id FROM expenses e WHERE e.group_jid = ? AND e.deleted = 0`)
+      .all(groupJid) as { id: number }[];
+    const payStmt = this.db.prepare(`SELECT user_jid, paid_cents FROM expense_payers WHERE expense_id = ?`);
+    const splitStmt = this.db.prepare(`SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`);
     for (const e of expenses) {
-      add(e.payer_jid, e.amount_cents);
-      const splits = splitStmt.all(e.id) as { user_jid: string; share_cents: number }[];
-      for (const s of splits) add(s.user_jid, -s.share_cents);
+      for (const p of payStmt.all(e.id) as { user_jid: string; paid_cents: number }[])
+        add(p.user_jid, p.paid_cents);
+      for (const s of splitStmt.all(e.id) as { user_jid: string; share_cents: number }[])
+        add(s.user_jid, -s.share_cents);
     }
     const settlements = this.db
       .prepare(
