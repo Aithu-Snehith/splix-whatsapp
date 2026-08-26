@@ -1,4 +1,4 @@
-import type { Ledger, SplitSpec } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
 import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
@@ -47,7 +47,7 @@ const WRITE_INTENTS = new Set<Intent["type"]>([
 function describeWrite(intent: Intent): string {
   switch (intent.type) {
     case "add_expense":
-      return ` ${fmtMoney(toCents(intent.amount))} "${intent.description}"`;
+      return `${intent.amount ? ` ${fmtMoney(toCents(intent.amount))}` : ""} "${intent.description}"`;
     case "settle":
       return ` ${fmtMoney(toCents(intent.amount))} ${intent.from}→${intent.to}`;
     case "edit_entry":
@@ -203,18 +203,56 @@ export class Service {
     );
   }
 
+  /**
+   * Turn stated payers into resolved payments and settle the total.
+   * Every name resolves BEFORE anything is written, so an unknown one
+   * aborts the whole expense as a clarify rather than half-applying it.
+   */
+  private resolvePayers(
+    stated: { name: string; amount: number }[],
+    statedTotal: number | undefined,
+    groupJid: string,
+    ctx: ExecContext
+  ): { payers: PayerSpec[]; amountCents: number } {
+    if (stated.length === 0) throw new Error("Who paid?");
+    const byJid = new Map<string, number>();
+    for (const p of stated) {
+      const cents = toCents(p.amount);
+      if (cents <= 0) throw new Error(`${p.name} can't have paid ${fmtMoney(cents)}.`);
+      const jid = this.resolve(p.name, groupJid, ctx);
+      byJid.set(jid, (byJid.get(jid) ?? 0) + cents); // same person twice → sum
+    }
+    const payers = [...byJid].map(([userJid, paidCents]) => ({ userJid, paidCents }));
+    const paid = payers.reduce((a, p) => a + p.paidCents, 0);
+    if (statedTotal !== undefined) {
+      const total = toCents(statedTotal);
+      if (paid !== total)
+        throw new Error(
+          `Those payments add up to ${fmtMoney(paid)}, not ${fmtMoney(total)} — which is right?`
+        );
+      return { payers, amountCents: total };
+    }
+    return { payers, amountCents: paid };
+  }
+
   private addExpense(intent: AddExpenseIntent, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(intent.groupName, ctx);
     const members = this.roster(group.jid);
     const resolve = (ref: string) => this.resolve(ref, group.jid, ctx);
 
-    const payerJid = resolve(intent.payer || "me");
+    const multi = intent.payers?.length
+      ? this.resolvePayers(intent.payers, intent.amount, group.jid, ctx)
+      : undefined;
+    const payers: PayerSpec[] = multi
+      ? multi.payers
+      : [{ userJid: resolve(intent.payer || "me"), paidCents: 0 }]; // filled in below
 
     // Bill photos with item allocations: the LLM read the items; we do the
     // math. Per-person pre-tax weights → the grand total (incl. taxes) is
     // distributed proportionally and exactly by weightedShares.
     if (intent.items?.length) {
-      const amountCents = toCents(intent.amount);
+      const amountCents = multi ? multi.amountCents : toCents(intent.amount!);
+      if (!multi) payers[0].paidCents = amountCents;
       // Trust gate: the model reports both line items and the printed subtotal.
       // If its own numbers disagree, the reading is unreliable — refuse to log.
       const itemsSumCheck = intent.items.reduce((a, i) => a + toCents(i.amount), 0);
@@ -253,7 +291,7 @@ export class Service {
       const shares = weightedShares(amountCents, parts.map((j) => weights.get(j)!));
       const rec = this.ledger.addExpense({
         groupJid: group.jid,
-        payers: [{ userJid: payerJid, paidCents: amountCents }],
+        payers,
         amountCents,
         description: intent.description,
         createdBy: ctx.senderJid,
@@ -289,7 +327,8 @@ export class Service {
     }
     if (participants.length === 0) throw new Error("Nobody left to split with!");
 
-    const amountCents = toCents(intent.amount);
+    const amountCents = multi ? multi.amountCents : toCents(intent.amount!);
+    if (!multi) payers[0].paidCents = amountCents;
     const values =
       intent.splitMode === "exact"
         ? intent.values?.map(toCents)
@@ -297,7 +336,7 @@ export class Service {
 
     const rec = this.ledger.addExpense({
       groupJid: group.jid,
-      payers: [{ userJid: payerJid, paidCents: amountCents }],
+      payers,
       amountCents,
       description: intent.description,
       createdBy: ctx.senderJid,

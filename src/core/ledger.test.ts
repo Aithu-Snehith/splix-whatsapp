@@ -387,4 +387,81 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(lines.filter((l) => l.startsWith("[write]")).length, 0, "reads must not log writes");
 }
 
+// --- multi-payer: two people pay one expense ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 1757, description: "odyssey tickets", payer: "me",
+      payers: [{ name: "me", amount: 1087 }, { name: "Ravi", amount: 670 }],
+      participants: ["me", "Ravi", "Anu"], splitMode: "equal" },
+    ctx
+  );
+  assert.ok(!r.error, `multi-payer add failed: ${r.reply}`);
+  const rec = ledger.getExpense(r.txRef!.id)!;
+  assert.equal(rec.payers.length, 2);
+  const paid = new Map(rec.payers.map((p) => [p.userJid, p.paidCents]));
+  assert.equal(paid.get(SNEH), 108700);
+  assert.equal(paid.get(RAVI), 67000);
+  assert.equal(rec.amountCents, 175700);
+  assert.ok(r.reply?.includes("Snehith ₹1,087 + Ravi ₹670"), `breakdown missing: ${r.reply}`);
+}
+
+// --- balances still sum to zero with several payers ---
+{
+  const total = [...ledger.balances(G).values()].reduce((a, b) => a + b, 0);
+  assert.equal(total, 0, "balances must sum to zero regardless of payer count");
+}
+
+// --- payments that don't match a stated total are rejected outright ---
+{
+  const before = ledger.history(G, 100).length;
+  const r = await service.execute(
+    { type: "add_expense", amount: 1757, description: "bad-sum", payer: "me",
+      payers: [{ name: "me", amount: 1087 }, { name: "Ravi", amount: 600 }],
+      participants: "all", splitMode: "equal" },
+    ctx
+  );
+  assert.ok(r.error, "a mismatched sum must be rejected");
+  assert.ok(r.reply?.includes("1,687"), `message should show the arithmetic: ${r.reply}`);
+  assert.equal(ledger.history(G, 100).length, before, "nothing may be written");
+}
+
+// --- with no stated total, it is derived from the payments ---
+{
+  const r = await service.execute(
+    { type: "add_expense", description: "derived-total", payer: "me",
+      payers: [{ name: "me", amount: 100 }, { name: "Ravi", amount: 50 }],
+      participants: "all", splitMode: "equal" } as never,
+    ctx
+  );
+  assert.ok(!r.error, `derive failed: ${r.reply}`);
+  assert.equal(ledger.getExpense(r.txRef!.id)!.amountCents, 15000);
+}
+
+// --- the same person listed twice is summed, not rejected ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 300, description: "dupe-payer", payer: "me",
+      payers: [{ name: "me", amount: 100 }, { name: "me", amount: 200 }],
+      participants: "all", splitMode: "equal" },
+    ctx
+  );
+  assert.ok(!r.error, `duplicate payers should merge: ${r.reply}`);
+  const rec = ledger.getExpense(r.txRef!.id)!;
+  assert.equal(rec.payers.length, 1);
+  assert.equal(rec.payers[0].paidCents, 30000);
+}
+
+// --- an unknown payer name asks, and writes nothing ---
+{
+  const before = ledger.history(G, 100).length;
+  const r = await service.execute(
+    { type: "add_expense", amount: 300, description: "unknown-payer", payer: "me",
+      payers: [{ name: "me", amount: 100 }, { name: "Zoya", amount: 200 }],
+      participants: "all", splitMode: "equal" },
+    ctx
+  );
+  assert.ok(r.clarify, "an unresolvable payer must clarify");
+  assert.equal(ledger.history(G, 100).length, before, "nothing may be written on clarify");
+}
+
 console.log("✅ all core tests passed");

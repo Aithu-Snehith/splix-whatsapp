@@ -24,9 +24,15 @@ export type Intent =
 
 export interface AddExpenseIntent {
   type: "add_expense";
-  amount: number; // in currency units, e.g. 1200.50
+  amount?: number; // in currency units, e.g. 1200.50; derived from `payers` when absent
   description: string;
   payer: string; // "me" or a name
+  /**
+   * Several people paid this one expense. Wins over `payer` when present.
+   * Amounts must sum to `amount`; when `amount` is absent it is derived
+   * from them.
+   */
+  payers?: { name: string; amount: number }[];
   participants: string[] | "all"; // names, or "all" for whole group
   exclude?: string[]; // used with "all": everyone except these
   splitMode: "equal" | "exact" | "shares" | "percent";
