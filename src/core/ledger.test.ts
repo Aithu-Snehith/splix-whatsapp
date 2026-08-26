@@ -516,4 +516,127 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(ledger.history(G, 100).length, before, "nothing may be written for a negative-amount payer");
 }
 
+// --- edit_entry: replace the payer set ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "repayer-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  assert.equal(ledger.getExpense(id)!.payers.length, 1);
+  const e = await service.execute(
+    { type: "edit_entry", ref: `e${id}`,
+      payers: [{ name: "me", amount: 400 }, { name: "Ravi", amount: 200 }] },
+    ctx
+  );
+  assert.ok(!e.error, `payer edit failed: ${e.reply}`);
+  const rec = ledger.getExpense(id)!;
+  assert.equal(rec.payers.length, 2);
+  const paid = new Map(rec.payers.map((p) => [p.userJid, p.paidCents]));
+  assert.equal(paid.get(SNEH), 40000);
+  assert.equal(paid.get(RAVI), 20000);
+}
+
+// --- new payers must sum to the expense total ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "repayer-badsum", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute(
+    { type: "edit_entry", ref: `e${id}`,
+      payers: [{ name: "me", amount: 400 }, { name: "Ravi", amount: 100 }] },
+    ctx
+  );
+  assert.ok(e.error, "a mismatched payer sum must be rejected");
+  assert.equal(ledger.getExpense(id)!.payers.length, 1, "nothing may change");
+}
+
+// --- amount-only edit, ONE payer: they now paid the new total ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "single-payer-amount", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, amount: 800 }, ctx);
+  assert.ok(!e.error, `amount edit failed: ${e.reply}`);
+  const rec = ledger.getExpense(id)!;
+  assert.equal(rec.amountCents, 80000);
+  assert.equal(rec.payers[0].paidCents, 80000, "the sole payer follows the new total");
+  assert.equal(rec.splits.reduce((a, s) => a + s.shareCents, 0), 80000, "splits still sum exactly");
+}
+
+// --- amount-only edit, SEVERAL payers: refused, never guessed ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "multi-payer-amount", payer: "me",
+      payers: [{ name: "me", amount: 400 }, { name: "Ravi", amount: 200 }],
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute({ type: "edit_entry", ref: `e${id}`, amount: 800 }, ctx);
+  assert.ok(e.error, "must not invent who paid what");
+  assert.ok(e.reply?.includes("two payers") || e.reply?.includes("2 payers"),
+    `should say why: ${e.reply}`);
+  const rec = ledger.getExpense(id)!;
+  assert.equal(rec.amountCents, 60000, "nothing may change");
+  assert.equal(rec.payers.length, 2);
+}
+
+// --- edit_entry: payer moves AND amount changes together, with several
+// existing payers — the new payer set must end up owing the new total, not
+// the amount silently changing while the old (now-stale) payer stays. ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 600, description: "payer-and-amount-multi", payer: "me",
+      payers: [{ name: "me", amount: 400 }, { name: "Ravi", amount: 200 }],
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute(
+    { type: "edit_entry", ref: `e${id}`, payer: "Anu", amount: 500 },
+    ctx
+  );
+  assert.ok(!e.error, `combined payer+amount edit failed: ${e.reply}`);
+  const rec = ledger.getExpense(id)!;
+  assert.equal(rec.amountCents, 50000, "amount must update");
+  assert.equal(rec.payers.length, 1, "the stated single payer replaces the whole old payer set");
+  assert.equal(rec.payers[0].userJid, ANU, "payer must move to Anu");
+  assert.equal(rec.payers[0].paidCents, 50000, "the new sole payer owes the NEW total, not the old one");
+}
+
+// --- edit_entry: the "nothing to change" no-op must not appear in the write
+// audit log — it wrote nothing to the ledger, so logging it as a write would
+// be a false entry. ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 100, description: "noop-edit-log-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  let e: Awaited<ReturnType<typeof service.execute>>;
+  try {
+    e = await service.execute({ type: "edit_entry", ref: `e${id}` }, ctx);
+  } finally {
+    console.log = realLog;
+  }
+  assert.ok(e.error, "an edit that changes nothing must be reported as not-a-write");
+  assert.equal(
+    lines.filter((l) => l.startsWith("[write]")).length,
+    0,
+    `a no-op edit must not be logged as a write; captured: ${JSON.stringify(lines)}`
+  );
+}
+
 console.log("✅ all core tests passed");

@@ -533,11 +533,15 @@ export class Service {
       intent.splitMode !== undefined ||
       intent.values !== undefined;
     if (
-      !intent.amount && !intent.description && !intent.payer &&
+      !intent.amount && !intent.description && !intent.payer && !intent.payers &&
       !resplit && !intent.from && !intent.to
     )
+      // Not an error the user needs an ⚠️ for — but it wrote nothing, so it
+      // must not be logged as a write either. `error: true` is how it opts
+      // out of the write-audit gate in Service.execute.
       return {
         reply: 'What should I change it to? e.g. "it was 200", "Ravi paid", or "just me and Anu".',
+        error: true,
       };
 
     if (entry.kind === "settlement") {
@@ -586,13 +590,42 @@ export class Service {
 
     const rec0 = this.ledger.getExpense(entry.id)!;
     // Use the EFFECTIVE new amount (stated correction if any, else the
-    // current one) for the new payer's paidCents — not the pre-edit amount,
+    // current one) for a stated payer's paidCents — not the pre-edit amount,
     // or a combined payer+amount edit fails the Σpaid=amount invariant.
     const newAmount = intent.amount ? toCents(intent.amount) : rec0.amountCents;
+
+    // Compose a stated payer/payers with a stated amount correctly: whichever
+    // payer set the user names must end up owing the NEW total. Order matters
+    // here — `intent.payer`/`intent.payers` must be checked before the
+    // amount-only branch, or a stated amount alongside a stated payer would
+    // change the total but silently leave the OLD payer set in place.
+    let payers: PayerSpec[] | undefined;
+    if (intent.payers?.length) {
+      payers = this.resolvePayers(
+        intent.payers,
+        intent.amount ?? rec0.amountCents / 100,
+        group.jid,
+        ctx
+      ).payers;
+    } else if (intent.payer) {
+      payers = [{ userJid: resolve(intent.payer), paidCents: newAmount }];
+    } else if (intent.amount) {
+      // The total moved but nobody said who paid what now. Fine for a single
+      // payer (they obviously paid the new total); with several payers we'd
+      // be guessing who covers the delta, so refuse instead of inventing it.
+      if (rec0.payers.length === 1) {
+        payers = [{ userJid: rec0.payers[0].userJid, paidCents: newAmount }];
+      } else {
+        throw new Error(
+          `${tag} has ${rec0.payers.length} payers — tell me what each paid now, e.g. "${this.ledger.displayName(rec0.payers[0].userJid)} 1187, ${this.ledger.displayName(rec0.payers[1].userJid)} 670".`
+        );
+      }
+    }
+
     this.ledger.editEntry("expense", entry.id, group.jid, {
       amountCents: intent.amount ? toCents(intent.amount) : undefined,
       description: intent.description,
-      payers: intent.payer ? [{ userJid: resolve(intent.payer), paidCents: newAmount }] : undefined,
+      payers,
       split,
     });
 

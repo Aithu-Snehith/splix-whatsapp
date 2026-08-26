@@ -116,6 +116,8 @@ export interface EditEntryIntent {
   description?: string;
   /** Expenses: who paid. */
   payer?: string;
+  /** Expenses: replace the whole payer set. Must sum to the amount. */
+  payers?: { name: string; amount: number }[];
   /** Expenses: who shares it. Triggers a full recompute of the shares. */
   participants?: string[] | "all";
   /** With participants "all": who to leave out. */
