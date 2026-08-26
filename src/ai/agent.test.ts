@@ -703,4 +703,29 @@ const toolTurns = (call: ChatCall) =>
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000);
 }
 
+// ---- T2: the `payers.length > 1` qualifier in brake 2's arithmetic-equality
+// shortcut (src/ai/tools.ts, licensed check) must still ask when there is
+// exactly ONE payer, even though newAmount equals that sole payer's amount
+// and the number is stated only ONCE. With one payer, "the total" and "that
+// payer's amount" are the same figure, so without the qualifier the
+// occurrence check would be satisfied twice by a single mention — silently
+// re-loosening brake 2 to the weaker "is this number stated anywhere" test.
+// Mutation-proved: deleting `intent.payers.length > 1 &&` from that
+// condition turns this red — see final-fix-report.md. ----
+{
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 90000 }], amountCents: 90000, description: "t2-single-payer-qualifier-test",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900,
+      newPayers: [{ name: "Snehith", amount: 900 }] } }]),
+  ]);
+  const res = await runAgent("actually snehith paid 900", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+    "a single payer whose amount equals newAmount, stated only once, must still ask — not be double-licensed by one occurrence");
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 90000, "nothing may change before confirmation");
+  assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 90000);
+}
+
 console.log("✅ all agent tests passed");

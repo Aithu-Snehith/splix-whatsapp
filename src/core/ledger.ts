@@ -234,7 +234,9 @@ export class Ledger {
       | undefined;
     if (!e) return undefined;
     const payers = this.db
-      .prepare(`SELECT user_jid, paid_cents FROM expense_payers WHERE expense_id = ?`)
+      .prepare(
+        `SELECT user_jid, paid_cents FROM expense_payers WHERE expense_id = ? ORDER BY paid_cents DESC`
+      )
       .all(id) as { user_jid: string; paid_cents: number }[];
     const splits = this.db
       .prepare(`SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ?`)

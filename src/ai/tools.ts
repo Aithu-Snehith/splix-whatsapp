@@ -549,6 +549,12 @@ export async function executeTool(
       const licensed = intent.payers?.length
         ? intent.payers.every((p) => license(stated, p.amount)) &&
           (intent.amount === undefined ||
+            // `payers.length > 1` is load-bearing, not decorative: with a
+            // single payer, newAmount and that payer's amount are the same
+            // number, so dropping this qualifier would let the equality
+            // hold trivially and re-license a total that was only ever
+            // stated once (already consumed by the per-payer check above).
+            // Covered by the single-payer test in agent.test.ts.
             (intent.payers.length > 1 && toCents(intent.amount) === payersTotalCents(intent)) ||
             license(stated, intent.amount))
         : license(stated, amount);

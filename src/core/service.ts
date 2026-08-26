@@ -93,6 +93,10 @@ export class Service {
     // "yes" confirmation, which bypasses the agent loop and so logged nothing at
     // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
     // we can never reconstruct afterwards.
+    // `!result.noop` is redundant today — `noop: true` is only ever set
+    // alongside `error: true`, so `!result.error` already excludes it — but
+    // both are checked explicitly so this stays correct if a future noop
+    // path ever sets `noop` without `error`.
     if (WRITE_INTENTS.has(intent.type) && !result.error && !result.noop && !result.clarify) {
       const ref = result.txRef
         ? `${result.txRef.kind === "expense" ? "e" : "s"}${result.txRef.id}`
@@ -235,7 +239,6 @@ export class Service {
     groupJid: string,
     ctx: ExecContext
   ): { payers: PayerSpec[]; amountCents: number } {
-    if (stated.length === 0) throw new Error("Who paid?");
     const byJid = new Map<string, number>();
     for (const p of stated) {
       const cents = toCents(p.amount);
@@ -282,7 +285,13 @@ export class Service {
         const tolerance = Math.max(500, Math.round(subCents * 0.01)); // ₹5 or 1%
         if (Math.abs(itemsSumCheck - subCents) > tolerance)
           throw new Error(
-            `I couldn't read the bill reliably (items I read total ${fmtMoney(itemsSumCheck)} but the printed subtotal is ${fmtMoney(subCents)}). Nothing logged — try a clearer photo, or type it, e.g. "paid ${intent.amount} for dinner, split all".`
+            // `intent.amount` is optional (Task 2 derives it from `payers`
+            // when absent) and must never be interpolated raw here — use the
+            // already-resolved `amountCents` instead, converted back to plain
+            // units (not rounded, so a single-payer decimal amount still
+            // reads exactly as the sender typed it) in the same plain-units
+            // style as every other typed-command example in this file.
+            `I couldn't read the bill reliably (items I read total ${fmtMoney(itemsSumCheck)} but the printed subtotal is ${fmtMoney(subCents)}). Nothing logged — try a clearer photo, or type it, e.g. "paid ${amountCents / 100} for dinner, split all".`
           );
         // Total triangle: printed subtotal + printed charges must reach the
         // claimed grand total, or the model misread one of them.

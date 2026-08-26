@@ -411,6 +411,34 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(paid.get(RAVI), 67000);
   assert.equal(rec.amountCents, 175700);
   assert.ok(r.reply?.includes("Snehith ₹1,087 + Ravi ₹670"), `breakdown missing: ${r.reply}`);
+  assert.equal(rec.payers[0].userJid, SNEH, "the larger payer must come first");
+}
+
+// --- M1: payer breakdown must render in descending paid_cents order, not
+// insertion order or JID order. Stated payer order is Ravi, Snehith, Anu
+// (also their insertion order into expense_payers); JIDs sort ascending
+// Snehith < Ravi < Anu; but paid_cents descending is Anu > Ravi > Snehith —
+// the reverse of both. The test above alone can't prove getExpense's ORDER
+// BY works, because there SNEH happens to both pay the most AND sort first
+// by JID; this one can't pass by either coincidence. ---
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 1000, description: "order-sensitive-payers-test", payer: "me",
+      payers: [{ name: "Ravi", amount: 300 }, { name: "me", amount: 200 }, { name: "Anu", amount: 500 }],
+      participants: ["me", "Ravi", "Anu"], splitMode: "equal" },
+    ctx
+  );
+  assert.ok(!r.error, `order-sensitive multi-payer add failed: ${r.reply}`);
+  const rec = ledger.getExpense(r.txRef!.id)!;
+  assert.deepEqual(
+    rec.payers.map((p) => p.userJid),
+    [ANU, RAVI, SNEH],
+    "getExpense must return payers sorted by paid_cents DESC, not insertion or JID order"
+  );
+  assert.ok(
+    r.reply?.includes("Anu ₹500 + Ravi ₹300 + Snehith ₹200"),
+    `breakdown must render largest-payer-first: ${r.reply}`
+  );
 }
 
 // --- balances still sum to zero with several payers ---
@@ -676,6 +704,74 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
     `an empty-payers no-op must not be logged as a write; captured: ${JSON.stringify(lines)}`
   );
   assert.equal(JSON.stringify(ledger.getExpense(id)), before, "the entry must be byte-identical");
+}
+
+// --- T1: the Σ paid_cents = amount_cents invariant, and its two supporting
+// guards, are enforced directly by Ledger.addExpense — not merely by
+// Service (which reconciles payers against a stated total first, with a
+// friendlier message, and so would never actually exercise these throws).
+// Mutation-proved: each guard was temporarily disabled and confirmed to
+// turn this suite red, then restored — see final-fix-report.md. ---
+{
+  const split = { participants: [SNEH, RAVI], mode: "equal" as const };
+
+  // payers sum to something other than amountCents
+  assert.throws(
+    () =>
+      ledger.addExpense({
+        groupJid: G,
+        payers: [{ userJid: SNEH, paidCents: 100 }, { userJid: RAVI, paidCents: 100 }],
+        amountCents: 300,
+        description: "t1-mismatched-sum",
+        createdBy: SNEH,
+        split,
+      }),
+    /Payments add up/,
+    "addExpense must reject payers whose sum doesn't equal amountCents"
+  );
+
+  // empty payers array
+  assert.throws(
+    () =>
+      ledger.addExpense({
+        groupJid: G,
+        payers: [],
+        amountCents: 100,
+        description: "t1-empty-payers",
+        createdBy: SNEH,
+        split,
+      }),
+    /at least one payer/,
+    "addExpense must reject an empty payers array"
+  );
+
+  // a payer who paid nothing (or negative)
+  assert.throws(
+    () =>
+      ledger.addExpense({
+        groupJid: G,
+        payers: [{ userJid: SNEH, paidCents: 0 }],
+        amountCents: 0,
+        description: "t1-zero-payer",
+        createdBy: SNEH,
+        split,
+      }),
+    /must have paid something/,
+    "addExpense must reject a payer with paidCents <= 0"
+  );
+  assert.throws(
+    () =>
+      ledger.addExpense({
+        groupJid: G,
+        payers: [{ userJid: SNEH, paidCents: -50 }],
+        amountCents: -50,
+        description: "t1-negative-payer",
+        createdBy: SNEH,
+        split,
+      }),
+    /must have paid something/,
+    "addExpense must reject a payer with negative paidCents"
+  );
 }
 
 console.log("✅ all core tests passed");
