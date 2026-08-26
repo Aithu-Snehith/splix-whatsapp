@@ -188,6 +188,54 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(after.amountCents, 10000);
   assert.equal(by.get(SNEH), 7000, "the 70/30 ratio must survive an amount-only correction");
   assert.equal(by.get(RAVI), 3000);
+  // Regression guard for CRITICAL 1: the payer row must rescale with the
+  // amount too, or Σ paid_cents drifts from amount_cents and balances stop
+  // summing to zero.
+  assert.equal(after.payers.length, 1);
+  assert.equal(after.payers[0].userJid, SNEH);
+  assert.equal(
+    after.payers[0].paidCents,
+    10000,
+    "the payer's paidCents must rescale with an amount-only correction, not stay stale"
+  );
+  assert.equal(
+    [...ledger.balances(G).values()].reduce((a, b) => a + b, 0),
+    0,
+    "balances must always sum to zero"
+  );
+}
+
+// --- edit_entry: changing payer AND amount together in one edit ---
+// Regression guard for CRITICAL 2: service.ts used to pass the PRE-edit
+// amount as the new payer's paidCents, which ledger.editEntry then validated
+// against the POST-edit amount — a combined correction that used to work
+// (independent columns) started throwing after the move to expense_payers.
+{
+  const r = await service.execute(
+    { type: "add_expense", amount: 100, description: "payer-amount-test", payer: "me",
+      participants: ["me", "Ravi"], splitMode: "equal" },
+    ctx
+  );
+  const id = r.txRef!.id;
+  const e = await service.execute(
+    { type: "edit_entry", ref: `e${id}`, payer: "Ravi", amount: 500 },
+    ctx
+  );
+  assert.ok(!e.error, `edit failed: ${e.reply}`);
+  const after = ledger.getExpense(id)!;
+  assert.equal(after.amountCents, 50000, "amount must update");
+  assert.equal(after.payers.length, 1);
+  assert.equal(after.payers[0].userJid, RAVI, "payer must move to Ravi");
+  assert.equal(
+    after.payers[0].paidCents,
+    50000,
+    "the new payer's paidCents must match the NEW amount, not the old one"
+  );
+  assert.equal(
+    [...ledger.balances(G).values()].reduce((a, b) => a + b, 0),
+    0,
+    "balances must always sum to zero"
+  );
 }
 
 // --- edit_entry: correcting who paid whom on a settlement ---

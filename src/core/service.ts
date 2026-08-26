@@ -530,10 +530,14 @@ export class Service {
     }
 
     const rec0 = this.ledger.getExpense(entry.id)!;
+    // Use the EFFECTIVE new amount (stated correction if any, else the
+    // current one) for the new payer's paidCents — not the pre-edit amount,
+    // or a combined payer+amount edit fails the Σpaid=amount invariant.
+    const newAmount = intent.amount ? toCents(intent.amount) : rec0.amountCents;
     this.ledger.editEntry("expense", entry.id, group.jid, {
       amountCents: intent.amount ? toCents(intent.amount) : undefined,
       description: intent.description,
-      payers: intent.payer ? [{ userJid: resolve(intent.payer), paidCents: rec0.amountCents }] : undefined,
+      payers: intent.payer ? [{ userJid: resolve(intent.payer), paidCents: newAmount }] : undefined,
       split,
     });
 

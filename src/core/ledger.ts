@@ -388,6 +388,9 @@ export class Ledger {
 
         const amountCents = changes.amountCents ?? entry.amountCents;
         if (changes.payers) {
+          if (changes.payers.length === 0) throw new Error("An expense needs at least one payer");
+          if (changes.payers.some((p) => p.paidCents <= 0))
+            throw new Error("Every payer must have paid something");
           const paid = changes.payers.reduce((a, p) => a + p.paidCents, 0);
           if (paid !== amountCents)
             throw new Error(`Payments add up to ${paid / 100} but the expense is ${amountCents / 100}`);
@@ -396,6 +399,19 @@ export class Ledger {
             `INSERT INTO expense_payers (expense_id, user_jid, paid_cents) VALUES (?, ?, ?)`
           );
           for (const p of changes.payers) ins.run(id, p.userJid, p.paidCents);
+        } else if (changes.amountCents && changes.amountCents !== entry.amountCents) {
+          // Amount-only correction → preserve whatever ratio is already there,
+          // same shape as the split rescale below. For a single payer this
+          // just sets them to the new total (the pre-migration behaviour).
+          const payers = this.db
+            .prepare(`SELECT user_jid AS u, paid_cents AS c FROM expense_payers WHERE expense_id = ?`)
+            .all(id) as { u: string; c: number }[];
+          const factor = changes.amountCents / entry.amountCents;
+          const scaled = payers.map((p) => ({ u: p.u, c: Math.round(p.c * factor) }));
+          const drift = changes.amountCents - scaled.reduce((a, p) => a + p.c, 0);
+          scaled.sort((a, b) => b.c - a.c)[0].c += drift; // keep the sum exact
+          const upd = this.db.prepare(`UPDATE expense_payers SET paid_cents = ? WHERE expense_id = ? AND user_jid = ?`);
+          for (const p of scaled) upd.run(p.c, id, p.u);
         }
         if (changes.split) {
           // Who shares it changed → the old shares mean nothing. Rebuild them
