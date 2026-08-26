@@ -99,6 +99,14 @@ const r1 = await service.execute(
   ctx
 );
 assert.ok(r1.reply?.includes("chai"), "expense reply mentions description");
+// Binding plan constraint: single-payer confirmation text must stay byte-identical.
+// Everything else in this suite uses .includes(), which would sail through a
+// wording change — pin the exact first line so a drift here is caught.
+assert.equal(
+  r1.reply?.split("\n")[0],
+  "✅ *chai* — ₹300, paid by Snehith",
+  "single-payer confirmation wording must not drift"
+);
 bal = ledger.balances(G);
 assert.equal(bal.get(ANU), 30000, "Anu excluded from chai (unchanged at +300 after her settlement)");
 
@@ -462,6 +470,50 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   );
   assert.ok(r.clarify, "an unresolvable payer must clarify");
   assert.equal(ledger.history(G, 100).length, before, "nothing may be written on clarify");
+}
+
+// --- audit log carries the amount even when it was derived, not stated ---
+{
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  let r: Awaited<ReturnType<typeof service.execute>>;
+  try {
+    r = await service.execute(
+      { type: "add_expense", description: "derived-log-test", payer: "me",
+        payers: [{ name: "me", amount: 100 }, { name: "Ravi", amount: 50 }],
+        participants: "all", splitMode: "equal" } as never,
+      ctx
+    );
+  } finally {
+    console.log = realLog;
+  }
+  assert.ok(!r.error, `derived add failed: ${r.reply}`);
+  const write = lines.find((l) => l.startsWith("[write]"));
+  assert.ok(write, `a write must always log; captured: ${JSON.stringify(lines)}`);
+  assert.ok(write.includes("₹150"), `the derived total must appear in the audit line: ${write}`);
+}
+
+// --- a payer stated with a non-positive amount is rejected, and writes nothing ---
+{
+  const before = ledger.history(G, 100).length;
+  const rZero = await service.execute(
+    { type: "add_expense", amount: 100, description: "zero-payer", payer: "me",
+      payers: [{ name: "me", amount: 0 }, { name: "Ravi", amount: 100 }],
+      participants: "all", splitMode: "equal" },
+    ctx
+  );
+  assert.ok(rZero.error, "a zero-amount payer must be rejected");
+  assert.equal(ledger.history(G, 100).length, before, "nothing may be written for a zero-amount payer");
+
+  const rNeg = await service.execute(
+    { type: "add_expense", amount: 100, description: "negative-payer", payer: "me",
+      payers: [{ name: "me", amount: -50 }, { name: "Ravi", amount: 150 }],
+      participants: "all", splitMode: "equal" },
+    ctx
+  );
+  assert.ok(rNeg.error, "a negative-amount payer must be rejected");
+  assert.equal(ledger.history(G, 100).length, before, "nothing may be written for a negative-amount payer");
 }
 
 console.log("✅ all core tests passed");

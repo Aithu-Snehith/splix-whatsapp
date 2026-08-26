@@ -28,6 +28,13 @@ export interface ExecResult {
   txRef?: { kind: "expense" | "settlement"; id: number };
   /** The intent failed (reply carries the ⚠️ message). Lets callers distinguish failure from confirmation. */
   error?: boolean;
+  /**
+   * The effective, resolved total for a write (in cents) — set by
+   * add_expense/settle/edit_entry so the `[write]` audit line can always
+   * carry an amount, even when the intent itself never stated one (e.g. a
+   * total derived from several payers).
+   */
+  amountCents?: number;
 }
 
 const toCents = (amount: number) => Math.round(amount * 100);
@@ -43,15 +50,20 @@ const WRITE_INTENTS = new Set<Intent["type"]>([
   "set_alias",
 ]);
 
-/** The money/label detail worth keeping in the write log, per intent kind. */
-function describeWrite(intent: Intent): string {
+/**
+ * The money/label detail worth keeping in the write log, per intent kind.
+ * Prefers the write's own resolved `amountCents` (known at write time, e.g.
+ * a total derived from several payers) over `intent.amount` (which may be
+ * absent or, in principle, stale).
+ */
+function describeWrite(intent: Intent, result: ExecResult): string {
   switch (intent.type) {
     case "add_expense":
-      return `${intent.amount ? ` ${fmtMoney(toCents(intent.amount))}` : ""} "${intent.description}"`;
+      return `${result.amountCents !== undefined ? ` ${fmtMoney(result.amountCents)}` : ""} "${intent.description}"`;
     case "settle":
-      return ` ${fmtMoney(toCents(intent.amount))} ${intent.from}→${intent.to}`;
+      return ` ${fmtMoney(result.amountCents ?? toCents(intent.amount))} ${intent.from}→${intent.to}`;
     case "edit_entry":
-      return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
+      return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(result.amountCents ?? toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
     case "delete_entry":
       return intent.ref ? ` ${intent.ref}` : "";
     case "set_alias":
@@ -77,7 +89,7 @@ export class Service {
         ? `${result.txRef.kind === "expense" ? "e" : "s"}${result.txRef.id}`
         : "—";
       console.log(
-        `[write] ${ref} ${intent.type}${describeWrite(intent)} by ${this.ledger.displayName(ctx.senderJid)}` +
+        `[write] ${ref} ${intent.type}${describeWrite(intent, result)} by ${this.ledger.displayName(ctx.senderJid)}` +
           (ctx.isGroup ? "" : " (via DM)")
       );
     }
@@ -308,6 +320,7 @@ export class Service {
           `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
           (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
         txRef: { kind: "expense", id: rec.id },
+        amountCents,
       };
     }
 
@@ -358,6 +371,7 @@ export class Service {
         `_(e${rec.id} · reply "wrong" or "delete e${rec.id}" to fix)_` +
         (ctx.isGroup ? "" : `\n📌 logged to *${group.name}*`),
       txRef: { kind: "expense", id: rec.id },
+      amountCents,
     };
   }
 
@@ -373,6 +387,7 @@ export class Service {
         `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
         (ctx.isGroup ? "" : ` in *${group.name}*`),
       txRef: { kind: "settlement", id },
+      amountCents,
     };
   }
 
@@ -543,6 +558,7 @@ export class Service {
       return {
         reply: `✏️ Updated ${tag}: ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)}`,
         txRef: { kind: entry.kind, id: entry.id },
+        amountCents: s.amountCents,
       };
     }
 
@@ -591,6 +607,7 @@ export class Service {
         `✏️ Updated ${tag}: *${rec.description}* — ${fmtMoney(rec.amountCents)}, paid by ${this.ledger.payerBreakdown(rec.payers)}\n` +
         `↳ ${perLine}`,
       txRef: { kind: entry.kind, id: entry.id },
+      amountCents: rec.amountCents,
     };
   }
 
