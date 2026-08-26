@@ -532,14 +532,25 @@ export async function executeTool(
     //    EVERY payer amount must be individually licensed by an occurrence in
     //    the message — one stated "400" licenses exactly one payer of 400,
     //    not two ([400, 400] against a message saying "400 … 200" is NOT
-    //    licensed) — and if a total is ALSO stated (newAmount alongside
-    //    newPayers), that total must be licensed too: the payers' derived
-    //    sum is not itself proof that a separately-stated total is real.
+    //    licensed). If a total is ALSO stated (newAmount alongside newPayers),
+    //    it's licensed either by its own separate occurrence, OR — for TWO OR
+    //    MORE payers only — by being arithmetically equal to the (already,
+    //    individually licensed) payers' total. That's pure arithmetic over
+    //    numbers each already passed their own occurrence check, so it cannot
+    //    reopen the exploit: [400,400] against "400 … 200" still fails at the
+    //    per-payer check (400 can't license twice) regardless of what
+    //    newAmount is. Restricted to 2+ payers deliberately: with exactly one
+    //    payer, "the total" and "that payer's amount" are the SAME number, so
+    //    the equality would hold trivially and let one stated figure silently
+    //    stand in for BOTH claims — that's the inherent occurrence-counting
+    //    limit the reviewer flagged as fine-as-is, not something to loosen.
     if (intent.type === "edit_entry") {
       const stated = statedAmounts(tctx.userText);
       const licensed = intent.payers?.length
         ? intent.payers.every((p) => license(stated, p.amount)) &&
-          (intent.amount === undefined || license(stated, intent.amount))
+          (intent.amount === undefined ||
+            (intent.payers.length > 1 && toCents(intent.amount) === payersTotalCents(intent)) ||
+            license(stated, intent.amount))
         : license(stated, amount);
       if (!licensed) {
         const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
