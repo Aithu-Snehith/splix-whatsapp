@@ -1,17 +1,35 @@
 {
   "name": "splix",
   "version": "0.1.0",
-  "description": "",
+  "description": "A WhatsApp-native expense-splitting agent — natural language in, clean balances out.",
   "main": "dist/index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aithu-Snehith/splix-whatsapp.git"
+  },
+  "homepage": "https://github.com/Aithu-Snehith/splix-whatsapp#readme",
+  "bugs": {
+    "url": "https://github.com/Aithu-Snehith/splix-whatsapp/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "tsx src/core/db.test.ts && tsx src/core/ledger.test.ts && tsx src/ai/agent.test.ts && tsx src/web/server.test.ts",
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "whatsapp",
+    "expense-splitting",
+    "splitwise",
+    "baileys",
+    "llm-agent",
+    "sqlite"
+  ],
+  "author": "Aithu Snehith",
+  "license": "MIT",
   "type": "module",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.115.0",

@@ -19,7 +19,10 @@
 # and the full test suite have both passed.
 set -euo pipefail
 
-SERVER="${SPLIX_SERVER:-root@your-server}"
+# Deploy host, as an ssh target (user@host). Only needed when running this
+# script from somewhere that isn't the server itself. Keep the real host out
+# of git: export SPLIX_SERVER in your shell, or put it in ~/.splix-deploy.
+SERVER="${SPLIX_SERVER:-}"
 APP_DIR="${SPLIX_APP_DIR:-/opt/splix}"
 SERVICE="splix"
 BRANCH="${SPLIX_BRANCH:-main}"
@@ -41,6 +44,7 @@ main() {
 
   # Not the deploy host? Hop to it and run there instead.
   if [[ ! -d $APP_DIR ]]; then
+    [[ -n $SERVER ]] || die "not the deploy host and SPLIX_SERVER is unset — export SPLIX_SERVER=user@host"
     say "Not the deploy host — running on $SERVER"
     exec ssh -t "$SERVER" "cd '$APP_DIR' && ./deploy.sh ${1:-}"
   fi

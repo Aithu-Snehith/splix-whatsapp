@@ -1,7 +1,15 @@
 # Splix — Deployment
 
-Production runs on `root@your-server` (Ubuntu 24.04) as a systemd service,
-with a dedicated WhatsApp number linked to it.
+Production runs on a small Ubuntu 24.04 VPS as a systemd service, with a
+dedicated WhatsApp number linked to it.
+
+> The host is deliberately not recorded in this repo. `deploy.sh` reads it
+> from `SPLIX_SERVER` (`user@host`) and only needs it when you run the script
+> from somewhere other than the server itself. Export it in your shell:
+>
+> ```bash
+> export SPLIX_SERVER=root@your-server
+> ```
 
 > ⚠️ **This is real production.** Real people in real WhatsApp groups settle
 > real money against this ledger. There is no staging environment. Never write
@@ -67,7 +75,7 @@ GitHub, then run `./deploy.sh` to resume normal service.
 ## Operating it
 
 ```bash
-ssh root@your-server
+ssh "$SPLIX_SERVER"
 systemctl status splix              # is it running?
 journalctl -u splix -f              # live logs
 journalctl -u splix -n 200         # recent logs
@@ -82,7 +90,7 @@ every handled message logs its parsed intent.
 The QR must be scanned from a terminal session:
 
 ```bash
-ssh root@your-server
+ssh "$SPLIX_SERVER"
 systemctl stop splix
 cd /opt/splix && node dist/index.js   # QR prints in the terminal
 # On the phone with the bot's number: WhatsApp → Settings → Linked devices → scan
@@ -100,12 +108,12 @@ Edit `/opt/splix/.env` on the server:
 
 ```
 SPLIX_PROVIDER=openai        # or anthropic
-# SPLIX_MODEL=gpt-4o-mini    # chat parsing
-# SPLIX_VISION_MODEL=gpt-4o  # bill photos
+# SPLIX_MODEL=gpt-4.1        # chat parsing
+# SPLIX_VISION_MODEL=gpt-4.1 # bill photos
 ```
 
-then `systemctl restart splix`. Defaults: gpt-4o-mini for chat, gpt-4o for
-bill photos (OpenAI) / claude-haiku-4-5 (Anthropic).
+then `systemctl restart splix`. Defaults: gpt-4.1 for both chat and bill
+photos (OpenAI) / claude-haiku-4-5 (Anthropic).
 
 ## Backups
 
