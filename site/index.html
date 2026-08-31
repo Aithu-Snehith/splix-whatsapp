@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Splix — expense splitting inside WhatsApp</title>
+<meta name="description" content="Splix is an expense splitter that lives in your WhatsApp group. Talk to it in plain language, photograph the bill, and it keeps the ledger exact to the paisa.">
+<link rel="canonical" href="https://splix.co.in/">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%233b4cca'/%3E%3Ctext x='50' y='72' font-size='64' font-family='Georgia,serif' font-weight='bold' fill='%23fff' text-anchor='middle'%3E%E2%82%B9%3C/text%3E%3C/svg%3E">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101223" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://splix.co.in/">
+<meta property="og:title" content="Splix — expense splitting inside WhatsApp">
+<meta property="og:description" content="Splix is an expense splitter that lives in your WhatsApp group. Talk to it in plain language, photograph the bill, and it keeps the ledger exact to the paisa.">
+<meta property="og:site_name" content="Splix">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Splix — expense splitting inside WhatsApp">
+<meta name="twitter:description" content="Splix is an expense splitter that lives in your WhatsApp group. Talk to it in plain language, photograph the bill, and it keeps the ledger exact to the paisa.">
+<style>
+  /* ---- tokens: light is the bare :root ---- */
+  :root {
+    --paper:      #f4f5f7;
+    --raised:     #ffffff;
+    --sunk:       #eceef3;
+    --ink:        #181b2e;
+    --ink-soft:   #5a5f78;
+    --ink-faint:  #878ca6;
+    --indigo:     #3b4cca;
+    --indigo-bg:  #e8eafb;
+    --sage:       #4c7a5e;
+    --sage-bg:    #e4efe8;
+    --rule:       #dfe1e8;
+    --bubble-in:  #ffffff;
+    --bubble-out: #e8eafb;
+    --shadow:     0 1px 2px rgba(24, 27, 46, .05), 0 8px 24px -12px rgba(24, 27, 46, .18);
+
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --sans:  system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono:  ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+    --col: 41rem;
+    --wide: 62rem;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper:      #101223;
+      --raised:     #191c31;
+      --sunk:       #15182a;
+      --ink:        #e7e8f0;
+      --ink-soft:   #9296b0;
+      --ink-faint:  #6d7291;
+      --indigo:     #8b96f5;
+      --indigo-bg:  #23274a;
+      --sage:       #7db08f;
+      --sage-bg:    #1d2c25;
+      --rule:       #282c45;
+      --bubble-in:  #1d2137;
+      --bubble-out: #23274a;
+      --shadow:     0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px -12px rgba(0, 0, 0, .6);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --paper:      #101223;
+    --raised:     #191c31;
+    --sunk:       #15182a;
+    --ink:        #e7e8f0;
+    --ink-soft:   #9296b0;
+    --ink-faint:  #6d7291;
+    --indigo:     #8b96f5;
+    --indigo-bg:  #23274a;
+    --sage:       #7db08f;
+    --sage-bg:    #1d2c25;
+    --rule:       #282c45;
+    --bubble-in:  #1d2137;
+    --bubble-out: #23274a;
+    --shadow:     0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px -12px rgba(0, 0, 0, .6);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 17px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: var(--col); margin: 0 auto; padding: 0 1.5rem; }
+  .wrap-wide { max-width: var(--wide); margin: 0 auto; padding: 0 1.5rem; }
+
+  a { color: var(--indigo); text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--indigo);
+    outline-offset: 3px;
+    border-radius: 3px;
+  }
+
+  /* ---- ledger-style section rules ---- */
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: .7rem;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    margin: 0;
+  }
+
+  .rule {
+    display: flex;
+    align-items: baseline;
+    gap: 1rem;
+    border-top: 1px solid var(--rule);
+    padding-top: .8rem;
+    margin-bottom: 2.6rem;
+  }
+  .rule .eyebrow:last-child { margin-left: auto; }
+
+  /* ---- type ---- */
+  h1, h2, h3 { font-family: var(--serif); font-weight: 600; text-wrap: balance; margin: 0; }
+
+  h1 {
+    font-size: clamp(2.5rem, 7vw, 4rem);
+    line-height: 1.02;
+    letter-spacing: -.02em;
+    margin-bottom: 1.1rem;
+  }
+  h2 {
+    font-size: clamp(1.7rem, 3.6vw, 2.3rem);
+    line-height: 1.15;
+    letter-spacing: -.015em;
+    margin-bottom: .9rem;
+  }
+  h3 {
+    font-size: 1.12rem;
+    line-height: 1.3;
+    margin-bottom: .3rem;
+  }
+
+  p { margin: 0 0 1.1rem; }
+  .lede { font-size: 1.2rem; color: var(--ink-soft); line-height: 1.5; }
+  .soft { color: var(--ink-soft); }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  section { padding: 3.6rem 0; }
+  .section-body > p:last-child { margin-bottom: 0; }
+
+  /* ---- hero ---- */
+  header { padding: 4.5rem 0 1rem; }
+  .badge {
+    display: inline-flex;
+    gap: .55rem;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: .72rem;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    color: var(--ink-soft);
+    border: 1px solid var(--rule);
+    border-radius: 100px;
+    padding: .3rem .75rem;
+    margin-bottom: 1.6rem;
+  }
+  .badge b { color: var(--indigo); font-weight: 600; }
+
+  /* ---- chat ---- */
+  .thread {
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    border-radius: 14px;
+    padding: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: .55rem;
+    margin: 2rem 0 0;
+  }
+  .thread-head {
+    display: flex;
+    align-items: baseline;
+    gap: .5rem;
+    padding: 0 .2rem .3rem;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: .5rem;
+  }
+  .thread-head .name { font-weight: 600; font-size: .92rem; }
+  .thread-head .meta { font-family: var(--mono); font-size: .7rem; color: var(--ink-faint); margin-left: auto; }
+
+  .msg {
+    max-width: 88%;
+    padding: .55rem .8rem;
+    border-radius: 12px;
+    font-size: .95rem;
+    line-height: 1.45;
+    box-shadow: var(--shadow);
+    position: relative;
+  }
+  .msg.them { align-self: flex-start; background: var(--bubble-in); border-top-left-radius: 4px; }
+  .msg.bot  { align-self: flex-start; background: var(--bubble-in); border-top-left-radius: 4px; }
+  .msg.me   { align-self: flex-end;   background: var(--bubble-out); border-top-right-radius: 4px; }
+  .msg .who {
+    display: block;
+    font-size: .72rem;
+    font-weight: 600;
+    color: var(--indigo);
+    margin-bottom: .15rem;
+  }
+  .msg .split { font-family: var(--mono); font-size: .85rem; font-variant-numeric: tabular-nums; display: block; }
+  .msg .ref { font-family: var(--mono); font-size: .72rem; color: var(--ink-faint); display: block; margin-top: .25rem; }
+  .msg .tick { color: var(--sage); font-weight: 600; }
+  .msg em { color: var(--ink-soft); }
+
+  .reaction {
+    align-self: flex-end;
+    font-size: .78rem;
+    background: var(--raised);
+    border: 1px solid var(--rule);
+    border-radius: 100px;
+    padding: .1rem .45rem;
+    margin: -.9rem .6rem 0 0;
+    box-shadow: var(--shadow);
+  }
+
+  /* staged reveal */
+  .stage { opacity: 0; transform: translateY(6px); }
+  .stage.shown { opacity: 1; transform: none; transition: opacity .38s ease, transform .38s ease; }
+  @media (prefers-reduced-motion: reduce) {
+    .stage { opacity: 1; transform: none; }
+    .stage.shown { transition: none; }
+  }
+
+  /* ---- example list ---- */
+  .examples { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; }
+  .examples li {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: .15rem .9rem;
+    padding: .85rem 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  .examples li:first-child { border-top: 1px solid var(--rule); }
+  .examples code {
+    font-family: var(--mono);
+    font-size: .88rem;
+    color: var(--ink);
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    border-radius: 5px;
+    padding: .1rem .4rem;
+    justify-self: start;
+  }
+  .examples span { color: var(--ink-soft); font-size: .93rem; }
+  @media (min-width: 34rem) {
+    .examples li { grid-template-columns: 21rem 1fr; align-items: baseline; }
+  }
+
+  /* ---- bill showcase ---- */
+  .bill-grid { display: grid; gap: 1.6rem; align-items: start; }
+  @media (min-width: 52rem) {
+    .bill-grid { grid-template-columns: 20rem 1fr; gap: 2.4rem; }
+  }
+
+  .receipt {
+    background: var(--raised);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    padding: 1.3rem 1.4rem 1.6rem;
+    font-family: var(--mono);
+    font-size: .82rem;
+    line-height: 1.75;
+    font-variant-numeric: tabular-nums;
+    box-shadow: var(--shadow);
+    /* torn lower edge */
+    -webkit-mask-image: radial-gradient(circle at 6px 100%, transparent 0 5px, #000 5.5px);
+    mask-image: radial-gradient(circle at 6px 100%, transparent 0 5px, #000 5.5px);
+    -webkit-mask-size: 12px 100%;
+    mask-size: 12px 100%;
+    -webkit-mask-repeat: repeat-x;
+    mask-repeat: repeat-x;
+  }
+  .receipt .shop { text-align: center; letter-spacing: .1em; font-weight: 600; }
+  .receipt .addr { text-align: center; color: var(--ink-faint); font-size: .74rem; margin-bottom: .7rem; }
+  .receipt hr { border: 0; border-top: 1px dashed var(--rule); margin: .55rem 0; }
+  .receipt .row { display: flex; justify-content: space-between; gap: 1rem; }
+  .receipt .row.total { font-weight: 600; font-size: .92rem; }
+  .receipt .row .lbl { color: var(--ink-soft); }
+  .receipt .row.total .lbl { color: var(--ink); }
+
+  .caption-note {
+    font-size: .85rem;
+    color: var(--ink-soft);
+    margin-top: .7rem;
+    padding-left: .2rem;
+  }
+
+  /* computed ledger table */
+  .ledger { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: .87rem; font-variant-numeric: tabular-nums; }
+  .ledger caption {
+    text-align: left;
+    font-family: var(--mono);
+    font-size: .7rem;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    padding-bottom: .5rem;
+  }
+  .ledger th {
+    text-align: right;
+    font-weight: 500;
+    font-size: .7rem;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    border-bottom: 1px solid var(--rule);
+    padding: 0 0 .35rem;
+  }
+  .ledger th:first-child { text-align: left; }
+  .ledger td { padding: .42rem 0; border-bottom: 1px solid var(--rule); text-align: right; }
+  .ledger td:first-child { text-align: left; font-family: var(--sans); font-size: .9rem; }
+  .ledger tr.sum td { border-bottom: 0; border-top: 2px solid var(--ink); font-weight: 600; padding-top: .5rem; }
+  .ledger .pre { color: var(--ink-soft); }
+  .table-scroll { overflow-x: auto; }
+
+  .verify {
+    margin-top: 1rem;
+    background: var(--sage-bg);
+    border-left: 2px solid var(--sage);
+    padding: .7rem .9rem;
+    font-size: .88rem;
+    color: var(--ink);
+    border-radius: 0 6px 6px 0;
+  }
+  .verify .k { font-family: var(--mono); font-size: .78rem; letter-spacing: .06em; text-transform: uppercase; color: var(--sage); display: block; margin-bottom: .15rem; }
+
+  /* ---- trust points ---- */
+  .points { display: grid; gap: 1.7rem; margin: 0; padding: 0; }
+  @media (min-width: 40rem) { .points { grid-template-columns: 1fr 1fr; gap: 1.9rem 2.2rem; } }
+  .point { margin: 0; }
+  .point h3 { margin-bottom: .35rem; }
+  .point p { font-size: .95rem; color: var(--ink-soft); margin: 0; }
+
+  /* ---- capability rows ---- */
+  .caps { display: grid; gap: 1.5rem; }
+  .cap { display: grid; gap: .3rem; }
+  .cap .q { font-family: var(--mono); font-size: .88rem; color: var(--ink); background: var(--sunk); border: 1px solid var(--rule); border-radius: 6px; padding: .45rem .65rem; }
+  .cap .a { font-size: .93rem; color: var(--ink-soft); padding-left: .1rem; }
+  .cap .a b { color: var(--ink); font-weight: 600; }
+
+  /* ---- cta ---- */
+  .cta-row { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; margin-top: 1.6rem; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .5rem;
+    background: var(--ink);
+    color: var(--paper);
+    text-decoration: none;
+    font-weight: 600;
+    font-size: .95rem;
+    padding: .7rem 1.2rem;
+    border-radius: 8px;
+    transition: transform .15s ease;
+  }
+  .btn:hover { transform: translateY(-1px); }
+  .btn svg { width: 18px; height: 18px; fill: currentColor; }
+  .btn-note { font-family: var(--mono); font-size: .78rem; color: var(--ink-faint); }
+  @media (prefers-reduced-motion: reduce) { .btn:hover { transform: none; } }
+
+  .caveat {
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    padding: 1rem 1.15rem;
+    background: var(--sunk);
+    font-size: .9rem;
+    color: var(--ink-soft);
+    margin-top: 2rem;
+  }
+  .caveat b { color: var(--ink); }
+
+  footer {
+    border-top: 1px solid var(--rule);
+    margin-top: 3rem;
+    padding: 2rem 0 3.5rem;
+    font-family: var(--mono);
+    font-size: .76rem;
+    color: var(--ink-faint);
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem 1.4rem;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <p class="badge"><b>Splix</b> <span>WhatsApp-native · self-hosted</span></p>
+    <h1>Split the bill by&nbsp;saying so.</h1>
+    <p class="lede">
+      Splix sits in the WhatsApp group you already argue about dinner in.
+      Talk to it like a person. It keeps the ledger — exact to the paisa.
+    </p>
+
+    <div class="thread" id="thread">
+      <div class="thread-head">
+        <span class="name">Goa Trip</span>
+        <span class="soft" style="font-size:.8rem">4 members</span>
+        <span class="meta">today</span>
+      </div>
+
+      <div class="msg me stage" data-step="1">
+        <span class="who">Sneh</span>
+        @Splix paid 1840 for dinner, split all
+      </div>
+
+      <div class="reaction stage" data-step="2">👀</div>
+
+      <div class="msg bot stage" data-step="3">
+        <span class="who">Splix</span>
+        <span class="tick">✅</span> <b>dinner</b> — <span class="num">₹1,840</span>, paid by Sneh
+        <span class="split">↳ ₹460/head × 4 (Sneh, Ravi, Anu, Meera)</span>
+        <span class="ref">e19 · reply "wrong" or "delete e19" to fix</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <div class="rule">
+      <p class="eyebrow">Plain language</p>
+      <p class="eyebrow">No syntax to learn</p>
+    </div>
+    <div class="section-body">
+      <h2>There is no app. There is no form.</h2>
+      <p class="soft">
+        Mention Splix and say what happened, the way you'd say it to a friend.
+        It works out who paid, who's sharing, and how to divide it.
+      </p>
+      <ul class="examples">
+        <li><code>paid 1840 for dinner</code> <span>Split equally across the whole group</span></li>
+        <li><code>paid 1200 for cab, everyone except Anu</code> <span>Whole group minus Anu</span></li>
+        <li><code>spent 600 on chai, split with Ravi</code> <span>Just the two of you</span></li>
+        <li><code>Ravi paid 2000 for the hotel</code> <span>Log what someone else paid</span></li>
+        <li><code>Ravi paid 900 and I paid 600 for the cab</code> <span>Two payers, one expense</span></li>
+        <li><code>I paid Ravi 500</code> <span>Records a repayment, not a shared cost</span></li>
+        <li><code>balance</code> · <code>hisab</code> <span>Who owes what, and the shortest way to square up</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap-wide">
+    <div class="rule">
+      <p class="eyebrow">Bill photos</p>
+      <p class="eyebrow">Item-aware</p>
+    </div>
+    <div style="max-width: var(--col); margin-bottom: 2.2rem;">
+      <h2>Photograph the bill. Say who had what.</h2>
+      <p class="soft">
+        Splix reads the receipt — every line item, the printed subtotal, each tax and
+        charge. Then it works out who owes what, spreading the taxes across people in
+        proportion to what they actually ordered.
+      </p>
+    </div>
+
+    <div class="bill-grid">
+      <div>
+        <div class="receipt">
+          <div class="shop">CAFE ARANYA</div>
+          <div class="addr">Indiranagar, Bengaluru</div>
+          <hr>
+          <div class="row"><span class="lbl">2 × Paneer Tikka</span><span>640</span></div>
+          <div class="row"><span class="lbl">1 × Veg Biryani</span><span>320</span></div>
+          <div class="row"><span class="lbl">2 × Mojito</span><span>440</span></div>
+          <div class="row"><span class="lbl">1 × Gulab Jamun</span><span>140</span></div>
+          <hr>
+          <div class="row"><span class="lbl">Subtotal</span><span>1,540</span></div>
+          <div class="row"><span class="lbl">CGST 2.5%</span><span>38.50</span></div>
+          <div class="row"><span class="lbl">SGST 2.5%</span><span>38.50</span></div>
+          <div class="row"><span class="lbl">Service charge 5%</span><span>77</span></div>
+          <hr>
+          <div class="row total"><span class="lbl">GRAND TOTAL</span><span>1,694</span></div>
+        </div>
+        <p class="caption-note">
+          Sent with the caption:<br>
+          <em>“@Splix split this — mojitos only me &amp; Ravi”</em>
+        </p>
+      </div>
+
+      <div>
+        <div class="table-scroll">
+          <table class="ledger">
+            <caption>What Splix computed</caption>
+            <thead>
+              <tr>
+                <th scope="col">Person</th>
+                <th scope="col">Ordered</th>
+                <th scope="col">Tax share</th>
+                <th scope="col">Owes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Sneh</td><td class="pre">495.00</td><td class="pre">49.50</td><td>₹544.50</td></tr>
+              <tr><td>Ravi</td><td class="pre">495.00</td><td class="pre">49.50</td><td>₹544.50</td></tr>
+              <tr><td>Anu</td><td class="pre">275.00</td><td class="pre">27.50</td><td>₹302.50</td></tr>
+              <tr><td>Meera</td><td class="pre">275.00</td><td class="pre">27.50</td><td>₹302.50</td></tr>
+              <tr class="sum"><td>Total</td><td class="pre">1,540.00</td><td class="pre">154.00</td><td>₹1,694</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="verify">
+          <span class="k">📋 Shown back to the group</span>
+          mojitos split 2 ways, rest 4 ways, taxes pro-rata
+        </div>
+
+        <p class="soft" style="font-size:.92rem; margin-top:1.2rem;">
+          The mojitos were ₹440 between two people; everything else was split four ways.
+          The ₹154 of tax and service follows the same proportions, so the four shares
+          add back to exactly the ₹1,694 printed on the bill — not ₹1,693.99.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="rule">
+      <p class="eyebrow">Trust</p>
+      <p class="eyebrow">Where the model stops</p>
+    </div>
+    <div class="section-body">
+      <h2>The model reads. Arithmetic does the splitting.</h2>
+      <p class="soft">
+        Language models are good at understanding a messy sentence and a crumpled
+        receipt. They are not good at money. So Splix doesn't let it near the maths:
+        the model's job ends at reading, and every rupee after that is computed.
+      </p>
+
+      <div class="points">
+        <div class="point">
+          <h3>It copies totals, never computes them</h3>
+          <p>The grand total is taken exactly as printed. The printed subtotal is then used to check the reading back against the bill.</p>
+        </div>
+        <div class="point">
+          <h3>Whole paise, always</h3>
+          <p>Money is stored as integer paise, and shares are reconciled so a split always sums to the total. No floating-point drift, ever.</p>
+        </div>
+        <div class="point">
+          <h3>It asks instead of guessing</h3>
+          <p>An unfamiliar name gets a question, not an assumption — <em>“🤔 I don't know 'arjun' yet — who do you mean?”</em> Answer once and it remembers.</p>
+        </div>
+        <div class="point">
+          <h3>It won't invent an amount</h3>
+          <p>A figure that appears nowhere in your message, or an unusually large one, stops and waits for you to confirm before anything is written.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="rule">
+      <p class="eyebrow">In practice</p>
+      <p class="eyebrow">The awkward parts</p>
+    </div>
+    <div class="section-body">
+      <h2>Real groups are messier than a form.</h2>
+      <p class="soft">Which is most of why the chat box beats a set of dropdowns.</p>
+
+      <div class="caps">
+        <div class="cap">
+          <div class="q">make that 1840</div>
+          <p class="a">Corrects the last entry in place. <b>“wrong”</b> deletes it, <b>“it was Ravi who paid”</b> changes the payer.</p>
+        </div>
+        <div class="cap">
+          <div class="q">call me Sneh</div>
+          <p class="a">Sets what it calls you. Nicknames and short forms are learned as it goes — <b>“sneh”</b> resolves to Snehith next time without asking.</p>
+        </div>
+        <div class="cap">
+          <div class="q">what do I owe overall?</div>
+          <p class="a">In a DM, your net position <b>across every group</b> at once — not just the one you're standing in.</p>
+        </div>
+        <div class="cap">
+          <div class="q">dashboard</div>
+          <p class="a">A read-only web page for the group: balances, settle plan, full history. <b>“new link”</b> invalidates it if it leaks.</p>
+        </div>
+        <div class="cap">
+          <div class="q">/balance</div>
+          <p class="a">Every core action has a plain command that works with <b>no AI at all</b> — and costs nothing to run.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="rule">
+      <p class="eyebrow">The honest part</p>
+      <p class="eyebrow">Run your own</p>
+    </div>
+    <div class="section-body">
+      <h2>It's a personal project, and it's yours to run.</h2>
+      <p class="soft">
+        Splix isn't a company and there's nothing to sign up for. It's open source:
+        point it at your own spare WhatsApp number and it's yours. The entire ledger
+        is one SQLite file on your machine — back that up and you've backed up
+        everything. Group chatter that isn't about money never leaves the box.
+      </p>
+
+      <div class="cta-row">
+        <a class="btn" href="https://github.com/Aithu-Snehith/splix-whatsapp">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          View the source
+        </a>
+        <span class="btn-note">MIT · Node 20+ · SQLite</span>
+      </div>
+
+      <div class="caveat">
+        <b>One caveat, stated plainly.</b> Splix connects through an unofficial
+        WhatsApp library, which is against WhatsApp's terms — the number you use can
+        be banned. Run it on a spare SIM, never your personal number. It's built for
+        a group of friends who all know what it is, not as a product.
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap" style="display:flex; flex-wrap:wrap; gap:.4rem 1.4rem; width:100%;">
+    <span>Splix</span>
+    <span>splix.co.in</span>
+    <span>Expense splitting inside WhatsApp</span>
+    <span style="margin-left:auto"><a href="https://github.com/Aithu-Snehith/splix-whatsapp">GitHub</a></span>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var steps = Array.prototype.slice.call(document.querySelectorAll("#thread .stage"));
+    var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (reduced) {
+      steps.forEach(function (el) { el.classList.add("shown"); });
+      return;
+    }
+
+    var delays = [350, 1250, 2100];
+    steps.forEach(function (el, i) {
+      setTimeout(function () { el.classList.add("shown"); }, delays[i] || (350 + i * 800));
+    });
+  })();
+</script>
+</body>
+</html>
