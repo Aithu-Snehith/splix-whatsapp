@@ -96,6 +96,13 @@ then 175,000+ restarts over 19 *unnoticed* days on 2026-09-12.
   re-pairing the device). Systemd will not restart on that code; the unit
   goes straight to `failed`, which is the honest state to be in.
 
+> **Once the unit is `failed`** (either limit above), systemd refuses
+> `systemctl start`/`restart splix` with "start request repeated too
+> quickly" until you clear it — `systemctl reset-failed splix` first. This
+> also affects `./deploy.sh`, whose own `systemctl restart splix` call will
+> fail the same way if the unit is already `failed` when you run it; run
+> `systemctl reset-failed splix` before deploying in that situation.
+
 ## Operating it
 
 ```bash
@@ -119,12 +126,14 @@ systemctl stop splix
 cd /opt/splix && node dist/index.js   # QR prints in the terminal
 # On the phone with the bot's number: WhatsApp → Settings → Linked devices → scan
 # After "✅ Connected as …": Ctrl-C, then:
+systemctl reset-failed splix   # no-op if it wasn't `failed`; required if it was
 systemctl start splix
 ```
 
 The session persists in `/opt/splix/data/auth` — this is a one-time step
-unless the phone unlinks the device. If the bot ever logs "Logged out",
-delete `/opt/splix/data/auth` and repeat.
+unless the phone unlinks the device. If the bot ever logs "Logged out", the
+unit will be `failed` (see "Updating the systemd unit" above) — delete
+`/opt/splix/data/auth` and repeat the steps above.
 
 ## Switching LLM provider / model
 

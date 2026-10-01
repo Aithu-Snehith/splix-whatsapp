@@ -62,7 +62,11 @@ export async function startConnection(
     if (connection === "close") {
       const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        console.error("❌ Logged out. Delete the auth folder and re-scan the QR.");
+        console.error(
+          "❌ Logged out — session unrecoverable. systemd will NOT auto-restart " +
+            "(RestartPreventExitStatus=2). To recover: re-pair (DEPLOY.md § Linking " +
+            "a WhatsApp number), then `systemctl reset-failed splix && systemctl start splix`."
+        );
         process.exit(EXIT_TERMINAL);
       }
       const delay = backoffDelayMs(attempt);
