@@ -22,7 +22,7 @@ dedicated WhatsApp number linked to it.
 | App code + build | `/opt/splix` — a **git checkout** tracking `origin/main` |
 | Config (API keys, provider) | `/opt/splix/.env` (mode 600, never in git) |
 | WhatsApp session + SQLite ledger | `/opt/splix/data/` — **back this up and you back up everything** |
-| Service unit | `/etc/systemd/system/splix.service` |
+| Service unit | `/etc/systemd/system/splix.service` — tracked in this repo at `deploy/splix.service`; **not** auto-applied by `deploy.sh` (see below) |
 | Last-deployed commit (for rollback) | `/opt/splix/.deploy/prev-commit` |
 
 ## Deploying changes
@@ -71,6 +71,30 @@ GitHub, then run `./deploy.sh` to resume normal service.
 > was rsynced into production and never committed — GitHub sat stale while real
 > users hit code that existed nowhere in version control. The pull-based design
 > makes that failure structurally impossible.
+
+### Updating the systemd unit
+
+`deploy.sh` only pulls, builds, tests, and restarts the app — it does not
+touch systemd config. If you change `deploy/splix.service`, apply it to the
+server by hand after the code deploy lands:
+
+```bash
+cp /opt/splix/deploy/splix.service /etc/systemd/system/splix.service
+systemctl daemon-reload
+systemctl restart splix
+```
+
+The unit enforces two safety limits, added after a dead WhatsApp session
+caused unbounded restart loops twice: 284 restarts in ~1.5h on 2026-08-24,
+then 175,000+ restarts over 19 *unnoticed* days on 2026-09-12.
+
+- `StartLimitIntervalSec=300` / `StartLimitBurst=10` — caps restarts at 10
+  per 5 minutes for any crash. Past that, `systemctl status splix` shows
+  `failed` instead of restarting forever.
+- `RestartPreventExitStatus=2` — the app exits with code `2` specifically
+  when the WhatsApp session is logged out (unrecoverable without a human
+  re-pairing the device). Systemd will not restart on that code; the unit
+  goes straight to `failed`, which is the honest state to be in.
 
 ## Operating it
 

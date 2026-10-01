@@ -1,0 +1,29 @@
+[Unit]
+Description=Splix WhatsApp expense-splitting bot
+After=network-online.target
+Wants=network-online.target
+# Defense in depth: if the service fails to stay up 10 times within 5
+# minutes for ANY reason, stop restarting and go to `failed` instead of
+# looping forever. (A dead WhatsApp session caused 284 restarts in ~1.5h
+# on 2026-08-24, then 175,000+ restarts over 19 unnoticed days on
+# 2026-09-12, before this existed.)
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/splix
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=5
+# Exit code 2 = terminal failure (WhatsApp session logged out). Only a
+# human re-pairing the device can fix this — don't restart-loop on it.
+# See the EXIT_TERMINAL contract in src/wa/connection.ts.
+RestartPreventExitStatus=2
+Environment=NODE_ENV=production
+# WhatsApp session + SQLite live in /opt/splix/data — backed up = everything
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
