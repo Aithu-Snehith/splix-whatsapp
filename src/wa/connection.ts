@@ -7,12 +7,25 @@ import { Boom } from "@hapi/boom";
 import qrcode from "qrcode-terminal";
 import pino from "pino";
 import { config } from "../config.js";
+import { backoffDelayMs } from "./backoff.js";
 
 export interface ConnectionCallbacks {
   onReady: (sock: WASocket) => void;
 }
 
-export async function startConnection(cb: ConnectionCallbacks): Promise<void> {
+/**
+ * Exit code contract with the systemd unit (see deploy/splix.service):
+ * 1 = unexpected/retryable failure, systemd restarts as usual.
+ * 2 = terminal failure (session logged out) — systemd must NOT restart;
+ *     the session can only be revived by a human re-pairing the device.
+ */
+const EXIT_RETRYABLE = 1;
+const EXIT_TERMINAL = 2;
+
+export async function startConnection(
+  cb: ConnectionCallbacks,
+  attempt = 0
+): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
   const logger = pino({ level: process.env.SPLIX_LOG ?? "warn" });
 
@@ -43,19 +56,23 @@ export async function startConnection(cb: ConnectionCallbacks): Promise<void> {
     }
     if (connection === "open") {
       console.log(`✅ Connected as ${sock.user?.id} (${sock.user?.name ?? "unnamed"})`);
+      attempt = 0; // reset backoff — this connection succeeded
       cb.onReady(sock);
     }
     if (connection === "close") {
       const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         console.error("❌ Logged out. Delete the auth folder and re-scan the QR.");
-        process.exit(1);
+        process.exit(EXIT_TERMINAL);
       }
-      console.log(`Connection closed (code ${code}). Reconnecting…`);
-      startConnection(cb).catch((e) => {
-        console.error("Reconnect failed:", e);
-        process.exit(1);
-      });
+      const delay = backoffDelayMs(attempt);
+      console.log(`Connection closed (code ${code}). Reconnecting in ${Math.round(delay / 1000)}s…`);
+      setTimeout(() => {
+        startConnection(cb, attempt + 1).catch((e) => {
+          console.error("Reconnect failed:", e);
+          process.exit(EXIT_RETRYABLE);
+        });
+      }, delay);
     }
   });
 }
