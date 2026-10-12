@@ -79,4 +79,41 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   ledger.setAlias(SNEH, "Snehith"); // restore for later blocks
 }
 
+// ---- Task 2: replying to a confirmation scopes a DM to that entry's group ----
+{
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000,
+    description: "snacks", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  // SNEH is in two groups and names none; the replied-to entry decides.
+  const r = await service.execute(
+    { type: "delete_entry" },
+    dmCtx(SNEH, { replyRef: { kind: "expense", id: e.id } })
+  );
+  assert.ok(!r.error, r.reply);
+  assert.equal(ledger.getEntry("expense", e.id, G), undefined, "entry should be deleted");
+
+  // An explicit group name still wins over the reply.
+  assert.equal(
+    service.targetGroup("Flat", dmCtx(SNEH, { replyRef: { kind: "expense", id: e.id } })).jid,
+    H
+  );
+
+  // A replyRef into a group the sender isn't in grants nothing.
+  const Z = "5555-6666@g.us";
+  ledger.upsertGroup(Z, "Other");
+  ledger.syncMembers(Z, [RAVI, ANU]);
+  const ez = ledger.addExpense({
+    groupJid: Z, payers: [{ userJid: RAVI, paidCents: 10000 }], amountCents: 10000,
+    description: "secret", createdBy: RAVI, split: { participants: [RAVI, ANU], mode: "equal" },
+  });
+  const rz = await service.execute(
+    { type: "delete_entry" },
+    dmCtx(SNEH, { replyRef: { kind: "expense", id: ez.id } })
+  );
+  assert.equal(rz.error, true);
+  assert.match(rz.reply ?? "", /Which group/);
+  assert.ok(ledger.getEntry("expense", ez.id, Z), "foreign entry must survive");
+}
+
 console.log("dm tests passed");

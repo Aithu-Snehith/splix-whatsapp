@@ -325,6 +325,15 @@ export class Ledger {
       .get(id) as ReturnType<Ledger["getSettlement"]>;
   }
 
+  /** The group an entry belongs to (deleted or not), or undefined if no such entry. */
+  entryGroup(kind: "expense" | "settlement", id: number): string | undefined {
+    const table = kind === "expense" ? "expenses" : "settlements";
+    const row = this.db.prepare(`SELECT group_jid AS g FROM ${table} WHERE id = ?`).get(id) as
+      | { g: string }
+      | undefined;
+    return row?.g;
+  }
+
   /** A live (non-deleted) entry of either kind, verified to belong to the group. */
   getEntry(
     kind: "expense" | "settlement",

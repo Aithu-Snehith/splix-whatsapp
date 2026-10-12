@@ -212,6 +212,13 @@ export class Service {
     const groups = this.ledger.groupsOf(ctx.senderJid);
     if (groups.length === 0) throw new Error("I don't see you in any groups yet — add me to one first.");
     if (groupName) return resolveGroup(groupName, groups);
+    // Replying to a confirmation scopes the DM to that entry's group — but
+    // only a group the sender is still in.
+    if (ctx.replyRef) {
+      const g = this.ledger.entryGroup(ctx.replyRef.kind, ctx.replyRef.id);
+      const mine = groups.find((x) => x.jid === g);
+      if (mine) return mine;
+    }
     if (groups.length === 1) return groups[0];
     throw new Error(
       `Which group? You're in: ${groups.map((g) => g.name).join(", ")}. Say e.g. "balance in ${groups[0].name}".`

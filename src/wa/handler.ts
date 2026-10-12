@@ -167,8 +167,11 @@ export class MessageHandler {
         ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
         undefined)
       : undefined;
+    // In a DM, any quote is of this 1:1 chat, and message_refs only holds the
+    // bot's own confirmations (looked up per chat) — so don't depend on
+    // WhatsApp filling contextInfo.participant for DM quotes.
     const replyRef =
-      isReplyToBot && ctxInfo?.stanzaId
+      (isReplyToBot || !isGroup) && ctxInfo?.stanzaId
         ? (() => {
             const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
             return hit && hit.groupJid === chatJid ? { kind: hit.kind, id: hit.txId } : undefined;

@@ -1,0 +1,93 @@
+/**
+ * MessageHandler tests on the deterministic (no-LLM) paths: /commands and
+ * pending-question answers. A FakeSock stands in for Baileys. Run: npm test
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { WAMessage, WASocket } from "@whiskeysockets/baileys";
+import { openDb } from "../core/db.js";
+import { Ledger } from "../core/ledger.js";
+import { MessageHandler } from "./handler.js";
+
+delete process.env.SPLIX_DEBUG; // .env on this box sets it; keep test output clean
+
+const ledger = new Ledger(openDb(join(mkdtempSync(join(tmpdir(), "splix-handler-test-")), "test.db")));
+
+const G = "1111-2222@g.us";
+const H = "3333-4444@g.us";
+const SNEH = "919000000001@s.whatsapp.net";
+const RAVI = "919000000002@s.whatsapp.net";
+const ANU = "919000000003@s.whatsapp.net";
+const KIRAN = "919000000004@s.whatsapp.net";
+const BOT = "919999999999@s.whatsapp.net";
+
+ledger.upsertGroup(G, "Goa Trip");
+ledger.upsertGroup(H, "Flat 402");
+for (const [j, n] of [[SNEH, "Snehith"], [RAVI, "Ravi"], [ANU, "Anu"], [KIRAN, "Kiran"]] as const)
+  ledger.upsertUser(j, n);
+ledger.syncMembers(G, [SNEH, RAVI, ANU]);
+ledger.syncMembers(H, [SNEH, KIRAN]);
+
+class FakeSock {
+  user = { id: "919999999999:7@s.whatsapp.net" };
+  sent: { jid: string; text: string; id: string }[] = [];
+  /** Sends to these JIDs throw, like a group the bot was removed from. */
+  failFor = new Set<string>();
+  /** groupMetadata answers; a missing JID throws. */
+  meta = new Map<string, { subject: string; participants: { id: string }[] }>();
+  private n = 0;
+  async sendMessage(jid: string, content: { text?: string; react?: unknown }) {
+    if (content.react) return undefined;
+    if (this.failFor.has(jid)) throw new Error("not-authorized");
+    const id = `bot-${++this.n}`;
+    this.sent.push({ jid, text: content.text ?? "", id });
+    return { key: { id } };
+  }
+  async groupMetadata(jid: string) {
+    const m = this.meta.get(jid);
+    if (!m) throw new Error("item-not-found");
+    return { id: jid, ...m };
+  }
+}
+
+const sock = new FakeSock();
+const handler = new MessageHandler(sock as unknown as WASocket, ledger);
+
+let seq = 0;
+/** A DM from `from`; with `reply`, it quotes an earlier bot message. */
+function dm(from: string, text: string, reply?: { stanzaId: string; participant?: string }): WAMessage {
+  const key = { remoteJid: from, fromMe: false, id: `in-${++seq}` };
+  if (!reply) return { key, message: { conversation: text } } as WAMessage;
+  return {
+    key,
+    message: {
+      extendedTextMessage: {
+        text,
+        contextInfo: {
+          stanzaId: reply.stanzaId,
+          participant: reply.participant,
+          quotedMessage: { conversation: "✅ earlier confirmation" },
+        },
+      },
+    },
+  } as WAMessage;
+}
+const lastTo = (jid: string) => [...sock.sent].reverse().find((s) => s.jid === jid)?.text ?? "";
+
+// ---- Task 2: "undo" as a reply to a DM confirmation, sender in two groups ----
+for (const participant of [BOT, undefined]) {
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000,
+    description: "chai", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  });
+  // The handler anchors DM confirmations to the DM chat JID.
+  const confirmId = `confirm-${e.id}`;
+  ledger.rememberMessageRef(confirmId, SNEH, "expense", e.id);
+  await handler.onMessage(dm(SNEH, "/undo", { stanzaId: confirmId, participant }));
+  assert.match(lastTo(SNEH), /Removed e\d+/, `participant=${participant}: ${lastTo(SNEH)}`);
+  assert.equal(ledger.getEntry("expense", e.id, G), undefined);
+}
+
+console.log("handler tests passed");
