@@ -18,7 +18,7 @@ In a **group** — mention the bot, then talk normally:
 - `Ravi paid 900 and I paid 600 for the cab` — multiple payers on one expense
 - `I paid Ravi 500` (records a settlement)
 - 📷 a bill photo + `split this among us` — reads the total, or splits item-aware
-- `balance` · `history` · `undo` · `total` · `dashboard` · `remind` · `help`
+- `balance` · `history` · `undo` · `changes` · `total` · `dashboard` · `remind` · `help`
 - Corrections in place: `make that 1840`, `it was Ravi who paid`, `delete that`
 - Structured commands always work: `/add 500 lunch`, `/paid Ravi 300`, `/balance`
 
@@ -26,6 +26,7 @@ In a **DM** to the bot:
 
 - `what do I owe overall?` — net across every group
 - `balance in Goa Trip` · `add 500 chai to Goa Trip, me and Ravi`
+- `call Ravi bhai in Goa Trip` — teach a nickname
 - `remind everyone in Flat 402` — posts a dues nudge in that group
 - `call me Sneh` — set your display name
 
