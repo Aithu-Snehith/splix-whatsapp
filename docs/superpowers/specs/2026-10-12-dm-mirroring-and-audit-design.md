@@ -104,7 +104,7 @@ firstActivityAt(): number | undefined                           // for "recorded
 | delete / undo | `🗑️ deleted e42 · *hotel* ₹6,000` / `↩️ undid e42 · *hotel* ₹6,000` |
 | link_rotate | `🔄 made a new dashboard link` |
 
-If a snapshot is missing or unreadable, it falls back to the bare action and ref (`✏️ edited e42`). An edit that changed only splits reads `✏️ edited e42 · *hotel* — now split Ravi, Anu`.
+If a snapshot is missing or unreadable, it falls back to the bare action and ref (`✏️ edited e42`). An edit that changed only who shares it reads `✏️ edited e42 · *hotel* now split Anu, Ravi` (names sorted). Several changed fields are joined with ` · `.
 
 `describeActivityWithMeta(row, nameOf)` adds the context the history view needs: `12 Oct · Ravi (DM) ✏️ edited e42 …`.
 
