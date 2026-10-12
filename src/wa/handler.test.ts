@@ -2,6 +2,7 @@
  * MessageHandler tests on the deterministic (no-LLM) paths: /commands and
  * pending-question answers. A FakeSock stands in for Baileys. Run: npm test
  */
+import "./handler.env.test.js"; // must stay first: sets env before config loads
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,8 +13,9 @@ import { Ledger } from "../core/ledger.js";
 import { MessageHandler } from "./handler.js";
 import { Service } from "../core/service.js";
 import { AttachmentStore } from "../core/attachments.js";
+import type { ChatResult, ProviderAdapter } from "../ai/provider.js";
 
-delete process.env.SPLIX_DEBUG; // .env on this box sets it; keep test output clean
+delete process.env.SPLIX_DEBUG; // .env on this box sets it; keep test output clean (also in handler.env.test.ts)
 
 const ledger = new Ledger(openDb(join(mkdtempSync(join(tmpdir(), "splix-handler-test-")), "test.db")));
 
@@ -59,10 +61,31 @@ const sock = new FakeSock();
 const store = new AttachmentStore(join(mkdtempSync(join(tmpdir(), "splix-handler-files-")), "files"));
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
 let downloads = 0;
+/** What the fake downloader returns next (reset to JPEG after each use). */
+let nextDownload: Buffer = JPEG;
 const handler = new MessageHandler(sock as unknown as WASocket, ledger, {
   service: new Service(ledger, store),
-  download: async () => { downloads++; return JPEG; },
+  download: async () => { downloads++; const b = nextDownload; nextDownload = JPEG; return b; },
 });
+
+/** Scripted LLM: each chat() call takes the next result; an empty script throws (→ 🤷). */
+class MockAdapter implements ProviderAdapter {
+  readonly name = "mock";
+  script: ChatResult[] = [];
+  /** Everything each call was given, serialized — to check what the model saw. */
+  seen: string[] = [];
+  async chat(opts: unknown): Promise<ChatResult> {
+    this.seen.push(JSON.stringify(opts));
+    const next = this.script.shift();
+    if (!next) throw new Error("mock script exhausted");
+    return next;
+  }
+}
+const llm = new MockAdapter();
+(handler as unknown as { adapter: ProviderAdapter }).adapter = llm;
+const llmEnd = (text = ""): ChatResult => ({ text, toolCalls: [], stop: "end", usage: { in: 1, out: 1 } });
+const llmCalls = (toolCalls: { id: string; name: string; input: Record<string, unknown> }[]): ChatResult =>
+  ({ text: "", toolCalls, stop: "tool_use", usage: { in: 1, out: 1 } });
 
 let seq = 0;
 /** A DM from `from`; with `reply`, it quotes an earlier bot message. */
@@ -277,6 +300,89 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   const out = sock.sent.slice(n);
   assert.equal(out.find((s) => s.jid === ANU)?.text, `📎 Photo added to *e${cab}*.\n📌 Goa Trip`);
   assert.match(out.find((s) => s.jid === G)?.text ?? "", new RegExp(`📎 added a photo to e${cab}`));
+}
+
+// ---- Removal words anywhere in a reply to a 📎 message remove only the photo ----
+{
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000,
+    description: "snacks", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, BY);
+  ledger.rememberMessageRef(`conf-snacks-${e.id}`, G, "expense", e.id);
+  for (const words of ["galat hai", "this photo is wrong"]) {
+    const n = sock.sent.length;
+    await handler.onMessage(photo(G, RAVI, undefined, { stanzaId: `conf-snacks-${e.id}`, participant: BOT }));
+    const added = sock.sent.slice(n).find((s) => s.jid === G)!;
+    assert.equal(added.text, `📎 Photo added to *e${e.id}*.`);
+    await handler.onMessage(group(G, RAVI, words, { stanzaId: added.id, participant: BOT }));
+    assert.equal(lastTo(G), `🗑️ Removed the photo from *e${e.id}*.`, words);
+    assert.equal(ledger.photoCount(G, "expense", e.id), 0, words);
+    assert.ok(ledger.getEntry("expense", e.id, G), `the expense must survive "${words}"`);
+  }
+  assert.equal(llm.script.length, 0);
+
+  // Any other reply to a 📎 message reaches the agent WITHOUT the 📎 text (it names the entry).
+  const n = sock.sent.length;
+  await handler.onMessage(photo(G, RAVI, undefined, { stanzaId: `conf-snacks-${e.id}`, participant: BOT }));
+  const added = sock.sent.slice(n).find((s) => s.jid === G)!;
+  llm.seen = [];
+  llm.script = [llmEnd("It was for snacks.")];
+  await handler.onMessage({
+    key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
+    message: {
+      extendedTextMessage: {
+        text: "what was this for?",
+        contextInfo: { stanzaId: added.id, participant: BOT, quotedMessage: { conversation: added.text } },
+      },
+    },
+  } as WAMessage);
+  assert.equal(llm.seen.length, 1, "the question should reach the agent");
+  // (Earlier 📎 lines may appear in the recent-chat history block; the quoted-reply framing must not.)
+  assert.doesNotMatch(llm.seen[0], /REPLYING to this earlier message|refers to ledger entry/);
+  assert.equal(ledger.photoCount(G, "expense", e.id), 1);
+  assert.ok(ledger.getEntry("expense", e.id, G));
+}
+
+// ---- Bill photo kept on what the agent recorded ----
+{
+  const addTool = (amount: number, description: string) =>
+    llmCalls([{ id: `t-${description}`, name: "add_expense", input: { amount, description, payer: "me", participants: "all", splitMode: "equal" } }]);
+  const newExpenseId = () => Number(lastTo(G).match(/\(e(\d+)/)![1]);
+
+  // (a) An addressed, captioned photo: the expense is recorded and the photo kept on it.
+  llm.script = [addTool(450, "lunch bill"), llmEnd()];
+  await handler.onMessage(photo(G, SNEH, "Splix split this"));
+  const lunch = newExpenseId();
+  assert.equal(ledger.getExpense(lunch)?.description, "lunch bill");
+  assert.equal(ledger.photoCount(G, "expense", lunch), 1);
+  assert.doesNotMatch(lastTo(G), /photo not saved/);
+
+  // (b) The photo can't be kept (not an image): the expense still stands, the reply says so.
+  llm.script = [addTool(320, "taxi bill"), llmEnd()];
+  nextDownload = Buffer.from("not an image at all");
+  await handler.onMessage(photo(G, SNEH, "Splix split this"));
+  const taxi = newExpenseId();
+  assert.equal(ledger.getExpense(taxi)?.description, "taxi bill");
+  assert.equal(ledger.photoCount(G, "expense", taxi), 0);
+  assert.match(lastTo(G), /\n\(photo not saved\)$/);
+
+  // (c) A text reply quoting an earlier photo: the image goes to the agent, but no copy is kept.
+  llm.script = [addTool(150, "juice bill"), llmEnd()];
+  const before = downloads;
+  await handler.onMessage({
+    key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
+    message: {
+      extendedTextMessage: {
+        text: "Splix add this one",
+        contextInfo: { stanzaId: "user-photo-1", participant: SNEH, quotedMessage: { imageMessage: { mimetype: "image/jpeg" } } },
+      },
+    },
+  } as WAMessage);
+  const juice = newExpenseId();
+  assert.equal(downloads, before + 1, "the quoted photo is still read");
+  assert.equal(ledger.getExpense(juice)?.description, "juice bill");
+  assert.equal(ledger.photoCount(G, "expense", juice), 0, "a quoted photo is never kept again");
+  assert.equal(llm.script.length, 0);
 }
 
 console.log("handler tests passed");

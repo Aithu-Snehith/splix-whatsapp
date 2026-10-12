@@ -21,8 +21,11 @@ const CHAT_TTL_MS = 30 * 60 * 1000;
 const CHAT_ENTRY_CHARS = 300;
 
 type TxRef = { kind: "expense" | "settlement"; id: number };
-/** "wrong" on a 📎/🗒️ message: removes that attachment, never the entry. */
-const REMOVE_RE = /^(wrong|galat|tappu|remove( it| this| that)?|delete( it| this| that)?|undo)[.! ]*$/i;
+/**
+ * A reply to a 📎/🗒️ message containing any of these words removes that
+ * attachment — never the entry ("galat hai", "this photo is wrong").
+ */
+const REMOVE_RE = /\b(wrong|galat|tappu|remove|delete|undo|hatao)\b/i;
 
 interface PendingClarify {
   intent: Intent;
@@ -252,8 +255,10 @@ export class MessageHandler {
     const replyRef: TxRef | undefined =
       ownHit && ownHit.kind !== "attachment" ? { kind: ownHit.kind, id: ownHit.txId } : undefined;
     // A message_refs hit in a DM means the quote was the bot's own confirmation.
+    // A 📎/🗒️ message's text ("📎 Photo added to *e12*.") is never shown to
+    // the agent: it names the entry, and "wrong" there must not delete it.
     let quotedFromBot =
-      isReplyToBot || (!isGroup && !!replyRef)
+      ownHit?.kind !== "attachment" && (isReplyToBot || (!isGroup && !!replyRef))
         ? (ctxInfo?.quotedMessage?.conversation ??
           ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
           undefined)
@@ -274,7 +279,8 @@ export class MessageHandler {
     const pkey = `${chatJid}|${bareId(senderJid)}`;
 
     // Attachment paths: deterministic, never the LLM.
-    if (attachmentRef && REMOVE_RE.test(cleanText)) {
+    // A note that merely mentions "wrong" ("note: amount was wrong") is still a note.
+    if (attachmentRef && REMOVE_RE.test(cleanText) && !parseNote(cleanText)) {
       const result = await this.service.execute({ type: "remove_attachment", id: attachmentRef.id }, execCtx);
       if (result.reply) await this.send(chatJid, result.reply, msg);
       return;
@@ -418,7 +424,7 @@ export class MessageHandler {
         this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now(), replyRef: execCtx.replyRef });
       }
       // The bill photo is kept on every entry it produced; the confirmation is the receipt.
-      const photoNote = this.keepPhoto(image, a.txRefs ?? [], execCtx);
+      const photoNote = this.keepPhoto(ownImage ? image : undefined, a.txRefs ?? [], execCtx);
       const replyText = photoNote ? `${a.reply ?? ""}\n${photoNote}`.trim() : a.reply;
       const sent = await this.deliver(chatJid, replyText, a.toGroup, msg);
       if (a.txRef && sent?.key?.id) {
@@ -444,7 +450,7 @@ export class MessageHandler {
     }
 
     const result = await this.service.execute(intent, execCtx);
-    const photoNote = result.txRef ? this.keepPhoto(image, [result.txRef], execCtx) : undefined;
+    const photoNote = result.txRef ? this.keepPhoto(ownImage ? image : undefined, [result.txRef], execCtx) : undefined;
     if (photoNote) result.reply = `${result.reply ?? ""}\n${photoNote}`.trim();
     if (process.env.SPLIX_DEBUG && result.reply) {
       console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
@@ -470,7 +476,11 @@ export class MessageHandler {
       this.ledger.rememberMessageRef(sent.key.id, chatJid, "attachment", result.attachmentId);
   }
 
-  /** Keep the photo this message carried on every entry it wrote. Returns a suffix for the reply when it failed. */
+  /**
+   * Keep the photo this message carried on every entry it wrote — its own
+   * photo only; a quoted earlier one (e.g. an edit replying to the bill) would
+   * just add a duplicate copy. Returns a suffix for the reply when it failed.
+   */
   private keepPhoto(image: ImageInput | undefined, refs: TxRef[], ctx: ExecContext): string | undefined {
     if (!image || refs.length === 0) return undefined;
     const bytes = Buffer.from(image.base64, "base64");
