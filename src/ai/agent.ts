@@ -10,6 +10,7 @@ import type { Member } from "../core/names.js";
 import type { ImageInput, ParseContext } from "./parser.js";
 import { isReasoningModel, type AgentTurn, type ProviderAdapter } from "./provider.js";
 import { AGENT_TOOLS, executeTool } from "./tools.js";
+import { draftMessage, type Draft } from "../core/draft.js";
 import { agentSystemPrompt } from "./prompt.js";
 
 export interface AgentDeps {
@@ -27,8 +28,8 @@ export interface AgentResult {
   toGroup?: { jid: string; name: string; text: string };
   /** Loop stopped to ask "who did you mean?" — handler stashes this. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent };
-  /** Loop stopped on a suspiciously large amount — handler stashes and asks for "yes". */
-  needsConfirm?: { intent: Intent };
+  /** Writes held as drafts until the sender says yes. */
+  drafts?: Draft[];
 }
 
 const MAX_REPLY_CHARS = 1200;
@@ -45,7 +46,8 @@ export async function runAgent(
   promptCtx: ParseContext,
   execCtx: ExecContext,
   deps: AgentDeps,
-  image?: ImageInput
+  image?: ImageInput,
+  opts: { forceDraft?: boolean; imageFloor?: boolean } = {}
 ): Promise<AgentResult | null> {
   const system = agentSystemPrompt(promptCtx, !!image);
   const model = image ? config.visionModel : config.model;
@@ -56,6 +58,7 @@ export async function runAgent(
   ];
 
   const confirmations: string[] = [];
+  const drafts: Draft[] = [];
   let txRef: AgentResult["txRef"];
   const txRefs: NonNullable<AgentResult["txRefs"]> = [];
   let toGroup: AgentResult["toGroup"];
@@ -99,11 +102,10 @@ export async function runAgent(
       turns.push({ role: "assistant", text: res.text || undefined, toolCalls: res.toolCalls });
       const results: { id: string; content: string; isError?: boolean }[] = [];
       let clarify: AgentResult["clarify"] | undefined;
-      let needsConfirm: AgentResult["needsConfirm"] | undefined;
       let pauseQuestion: string | undefined;
 
       for (const call of res.toolCalls) {
-        if (clarify || needsConfirm) {
+        if (clarify) {
           // Once we're waiting on the user, later calls in the same turn can't run.
           results.push({ id: call.id, content: "not executed — waiting for the user's answer", isError: true });
           continue;
@@ -127,8 +129,10 @@ export async function runAgent(
           service: deps.service,
           ledger: deps.ledger,
           userText: text,
+          hasImage: !!image || !!opts.imageFloor,
+          forceDraft: opts.forceDraft,
         });
-        if (!outcome.isError && !outcome.clarify && !outcome.needsConfirm) {
+        if (!outcome.isError && !outcome.clarify && !outcome.draft) {
           if (outcome.confirmation) {
             // A write changes ledger state — cached read results are now stale.
             for (const [k, v] of executed) if (!v.isWrite) executed.delete(k);
@@ -137,18 +141,18 @@ export async function runAgent(
         }
         if (process.env.SPLIX_DEBUG) {
           console.log(
-            `[agent]   tool=${call.name} ${outcome.isError ? "ERROR" : outcome.clarify ? "CLARIFY" : "ok"}: ${outcome.content.slice(0, 200)}`
+            `[agent]   tool=${call.name} ${outcome.isError ? "ERROR" : outcome.clarify ? "CLARIFY" : outcome.draft ? "DRAFT" : "ok"}: ${outcome.content.slice(0, 200)}`
           );
+        }
+        if (outcome.draft) {
+          drafts.push(outcome.draft);
+          executed.set(dedupeKey, { content: outcome.content, isWrite: true }); // a repeat must not draft twice
+          results.push({ id: call.id, content: outcome.content });
+          continue;
         }
         if (outcome.clarify) {
           clarify = { ref: outcome.clarify.ref, candidates: outcome.clarify.candidates, intent: outcome.clarify.intent };
           pauseQuestion = outcome.clarify.question;
-          results.push({ id: call.id, content: outcome.content, isError: true });
-          continue;
-        }
-        if (outcome.needsConfirm) {
-          needsConfirm = { intent: outcome.needsConfirm.intent };
-          pauseQuestion = outcome.needsConfirm.question;
           results.push({ id: call.id, content: outcome.content, isError: true });
           continue;
         }
@@ -161,11 +165,19 @@ export async function runAgent(
         results.push({ id: call.id, content: outcome.content, isError: outcome.isError });
       }
 
-      if (clarify || needsConfirm) {
+      if (clarify) {
         // Ask now; the pending flow in the handler resumes the stashed intent on answer.
-        const reply = [...confirmations, pauseQuestion].filter(Boolean).join("\n\n");
-        console.log(`[agent] done iters=${iter} tokens=${totalIn}/${totalOut} outcome=${clarify ? "clarify" : "confirm"}`);
-        return { reply, txRef, txRefs: txRefs.length ? txRefs : undefined, toGroup, clarify, needsConfirm };
+        const draftBlock = drafts.length ? draftMessage(drafts) : undefined;
+        const reply = [...confirmations, draftBlock, pauseQuestion].filter(Boolean).join("\n\n");
+        console.log(`[agent] done iters=${iter} tokens=${totalIn}/${totalOut} outcome=clarify drafts=${drafts.length}`);
+        return {
+          reply,
+          txRef,
+          txRefs: txRefs.length ? txRefs : undefined,
+          toGroup,
+          clarify,
+          drafts: drafts.length ? drafts : undefined,
+        };
       }
 
       turns.push({ role: "tool", results });
@@ -177,11 +189,18 @@ export async function runAgent(
     }
   } catch (err) {
     console.error("[agent] failed:", err);
-    if (confirmations.length === 0) return null; // handler sends the generic fallback
+    if (confirmations.length === 0 && drafts.length === 0) return null; // handler sends the generic fallback
     closing = "⚠️ Something went wrong partway — the above is what I completed.";
   }
 
-  console.log(`[agent] done tokens=${totalIn}/${totalOut} confirmations=${confirmations.length}`);
-  const reply = [...confirmations, closing ? sanitize(closing) : undefined].filter(Boolean).join("\n\n");
-  return { reply: reply || undefined, txRef, txRefs: txRefs.length ? txRefs : undefined, toGroup };
+  console.log(`[agent] done tokens=${totalIn}/${totalOut} confirmations=${confirmations.length} drafts=${drafts.length}`);
+  const draftBlock = drafts.length ? draftMessage(drafts) : undefined;
+  const reply = [...confirmations, closing ? sanitize(closing) : undefined, draftBlock].filter(Boolean).join("\n\n");
+  return {
+    reply: reply || undefined,
+    txRef,
+    txRefs: txRefs.length ? txRefs : undefined,
+    toGroup,
+    drafts: drafts.length ? drafts : undefined,
+  };
 }

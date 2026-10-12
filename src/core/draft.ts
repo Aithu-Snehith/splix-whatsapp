@@ -84,6 +84,10 @@ function typed(intent: Extract<Intent, { type: "add_expense" | "edit_entry" }>, 
     return (
       intent.payers.every((p) => license(stated, p.amount)) &&
       (intent.amount === undefined ||
+        // A total equal to the (each individually licensed) payers' sum is
+        // licensed by arithmetic — but only for 2+ payers: with one payer the
+        // total and that payer's amount are the same number, so one stated
+        // figure would license both claims.
         (intent.payers.length > 1 && toCents(intent.amount) === payersTotalCents(intent)) ||
         license(stated, intent.amount))
     );

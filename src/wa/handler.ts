@@ -410,7 +410,7 @@ export class MessageHandler {
         }
         return;
       }
-      if (reacted) await this.react(msg, a.clarify || a.needsConfirm ? "🤔" : "✅");
+      if (reacted) await this.react(msg, a.clarify || a.drafts?.length ? "🤔" : "✅");
       if (a.clarify) {
         this.pendingClarify.set(pkey, {
           intent: a.clarify.intent,
@@ -420,8 +420,9 @@ export class MessageHandler {
           replyRef: execCtx.replyRef,
         });
       }
-      if (a.needsConfirm) {
-        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now(), replyRef: execCtx.replyRef });
+      // Stop-gap until drafts get their own store: only the first draft is kept.
+      if (a.drafts?.length) {
+        this.pendingConfirm.set(pkey, { intent: a.drafts[0].intent, at: Date.now(), replyRef: execCtx.replyRef });
       }
       // The bill photo is kept on every entry it produced; the confirmation is the receipt.
       const photoNote = this.keepPhoto(ownImage ? image : undefined, a.txRefs ?? [], execCtx);

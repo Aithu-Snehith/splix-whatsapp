@@ -343,31 +343,43 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   assert.ok(ledger.getEntry("expense", e.id, G));
 }
 
-// ---- Bill photo kept on what the agent recorded ----
+// ---- A photo is kept on what the agent recorded ----
+// Photo-sourced expenses are now held as drafts (nothing recorded, so nothing
+// to keep the photo on until "yes"); a settlement with a payment screenshot
+// still records straight away, so it carries the photo-keeping coverage.
 {
   const addTool = (amount: number, description: string) =>
     llmCalls([{ id: `t-${description}`, name: "add_expense", input: { amount, description, payer: "me", participants: "all", splitMode: "equal" } }]);
-  const newExpenseId = () => Number(lastTo(G).match(/\(e(\d+)/)![1]);
+  const settleTool = (amount: number, note: string) =>
+    llmCalls([{ id: `t-${note}`, name: "settle", input: { amount, from: "me", to: "Anu", note } }]);
+  const newSettlementId = () => Number(lastTo(G).match(/\(s(\d+)\)/)![1]);
 
-  // (a) An addressed, captioned photo: the expense is recorded and the photo kept on it.
+  // (0) A bill photo's expense is a draft: nothing recorded, no photo kept.
+  const expensesBefore = ledger.history(G, 1000).length;
   llm.script = [addTool(450, "lunch bill"), llmEnd()];
   await handler.onMessage(photo(G, SNEH, "Splix split this"));
-  const lunch = newExpenseId();
-  assert.equal(ledger.getExpense(lunch)?.description, "lunch bill");
-  assert.equal(ledger.photoCount(G, "expense", lunch), 1);
+  assert.match(lastTo(G), /📝 Check this before I record it:\n\*lunch bill\* ₹450/);
+  assert.equal(ledger.history(G, 1000).length, expensesBefore, "a photo expense must not record without yes");
+
+  // (a) An addressed, captioned payment screenshot: the settlement is recorded and the photo kept on it.
+  llm.script = [settleTool(450, "lunch upi"), llmEnd()];
+  await handler.onMessage(photo(G, SNEH, "Splix I paid Anu"));
+  const lunch = newSettlementId();
+  assert.equal(ledger.getSettlement(lunch)?.amountCents, 45000);
+  assert.equal(ledger.photoCount(G, "settlement", lunch), 1);
   assert.doesNotMatch(lastTo(G), /photo not saved/);
 
-  // (b) The photo can't be kept (not an image): the expense still stands, the reply says so.
-  llm.script = [addTool(320, "taxi bill"), llmEnd()];
+  // (b) The photo can't be kept (not an image): the settlement still stands, the reply says so.
+  llm.script = [settleTool(320, "taxi upi"), llmEnd()];
   nextDownload = Buffer.from("not an image at all");
-  await handler.onMessage(photo(G, SNEH, "Splix split this"));
-  const taxi = newExpenseId();
-  assert.equal(ledger.getExpense(taxi)?.description, "taxi bill");
-  assert.equal(ledger.photoCount(G, "expense", taxi), 0);
+  await handler.onMessage(photo(G, SNEH, "Splix I paid Anu"));
+  const taxi = newSettlementId();
+  assert.equal(ledger.getSettlement(taxi)?.amountCents, 32000);
+  assert.equal(ledger.photoCount(G, "settlement", taxi), 0);
   assert.match(lastTo(G), /\n\(photo not saved\)$/);
 
   // (c) A text reply quoting an earlier photo: the image goes to the agent, but no copy is kept.
-  llm.script = [addTool(150, "juice bill"), llmEnd()];
+  llm.script = [settleTool(150, "juice upi"), llmEnd()];
   const before = downloads;
   await handler.onMessage({
     key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
@@ -378,10 +390,10 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
       },
     },
   } as WAMessage);
-  const juice = newExpenseId();
+  const juice = newSettlementId();
   assert.equal(downloads, before + 1, "the quoted photo is still read");
-  assert.equal(ledger.getExpense(juice)?.description, "juice bill");
-  assert.equal(ledger.photoCount(G, "expense", juice), 0, "a quoted photo is never kept again");
+  assert.equal(ledger.getSettlement(juice)?.amountCents, 15000);
+  assert.equal(ledger.photoCount(G, "settlement", juice), 0, "a quoted photo is never kept again");
   assert.equal(llm.script.length, 0);
 }
 

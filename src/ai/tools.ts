@@ -4,17 +4,17 @@
  * Intent/Service machinery — the LLM never touches the ledger directly.
  *
  * Read tools return data (with a preformatted `display` string) for the model
- * to reason over. Write tools execute immediately; their Service confirmation
- * line is collected by the loop and shown to the user verbatim.
+ * to reason over. Write tools execute immediately unless the draft gate holds
+ * them as a draft (see executeTool); each Service confirmation line is
+ * collected by the loop and shown to the user verbatim.
  */
 import type { Intent } from "../core/intents.js";
-import type { Service, ExecContext } from "../core/service.js";
+import type { Service, ExecContext, ExecResult } from "../core/service.js";
 import type { Ledger } from "../core/ledger.js";
 import type { Member } from "../core/names.js";
 import type { ToolDef } from "./provider.js";
 import { fmtMoney } from "../core/service.js";
-import { config } from "../config.js";
-import { statedAmounts, license, payersTotalCents, amountOf } from "../core/draft.js";
+import { needsDraft, type Draft } from "../core/draft.js";
 
 const person = (desc: string) => ({ type: "string", description: desc });
 const groupName = {
@@ -60,6 +60,11 @@ export const AGENT_TOOLS: ToolDef[] = [
         values: { type: "array", items: { type: "number" }, description: "For exact/shares/percent: one value per participant, same order" },
         groupName,
         breakdown: { type: "string", description: "Bill photos: ONE short line explaining the allocation so humans can verify" },
+        confirm: {
+          type: "boolean",
+          description:
+            "true when this isn't straightforward — read from a photo, a total you calculated, item-wise or tax/service allocation, an uneven split, several payers, or wording you had to interpret. The user sees a draft and must say yes. Leave false/omit for plain cases (one payer, equal split, amount typed by the user).",
+        },
         subtotal: { type: "number", description: "Bill photos: the printed PRE-TAX total, used to cross-check the item reading" },
         charges: { type: "array", items: { type: "number" }, description: "Bill photos: every printed line between subtotal and grand total, as printed; discounts negative" },
         items: {
@@ -163,6 +168,11 @@ export const AGENT_TOOLS: ToolDef[] = [
         values: { type: "array", items: { type: "number" }, description: "For exact/shares/percent: one value per participant, same order" },
         newFrom: person("Settlements: who paid, if that was wrong"),
         newTo: person("Settlements: who received, if that was wrong"),
+        confirm: {
+          type: "boolean",
+          description:
+            "true when this isn't straightforward — read from a photo, a total you calculated, item-wise or tax/service allocation, an uneven split, several payers, or wording you had to interpret. The user sees a draft and must say yes. Leave false/omit for plain cases (one payer, equal split, amount typed by the user).",
+        },
         groupName,
       },
     },
@@ -227,8 +237,8 @@ export interface ToolOutcome {
   toGroup?: { jid: string; name: string; text: string };
   /** Unresolvable person reference: the loop aborts and the handler asks. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent; question: string };
-  /** Suspiciously large amount: nothing was written; the handler asks for a "yes". */
-  needsConfirm?: { intent: Intent; question: string };
+  /** Not written: shown to the user as a draft awaiting "yes". */
+  draft?: Draft;
 }
 
 export interface ToolCtx {
@@ -240,6 +250,9 @@ export interface ToolCtx {
    * actually said, rather than trusting the model's arguments alone.
    */
   userText: string;
+  hasImage: boolean;
+  /** A revision of a pending draft: every add/edit is drafted. */
+  forceDraft?: boolean;
 }
 
 const WRITE_TOOLS = new Set([
@@ -255,8 +268,6 @@ const WRITE_TOOLS = new Set([
 ]);
 
 const err = (msg: string): ToolOutcome => ({ content: msg, isError: true });
-
-const toCents = (n: number) => Math.round(n * 100);
 
 function num(v: unknown): number | undefined {
   const n = Number(v);
@@ -457,68 +468,35 @@ export async function executeTool(
   const intent = buildIntent(name, input ?? {});
   if (typeof intent === "string") return err(intent);
 
-  // Sanity brakes. Neither one writes anything until the sender confirms.
-  const amount = amountOf(intent);
-  if (amount !== undefined) {
-    // 1. Amounts this large are usually a misread or a hallucination. When
-    //    `payers` are present, gate on the LARGER of the stated total and
-    //    what the payers add up to — a small stated `amount` paired with
-    //    huge payer entries must not be able to slip under the ceiling
-    //    (they'd otherwise only be caught later, and less gracefully, by
-    //    resolvePayers' sum-mismatch error).
-    const derivedCents = payersTotalCents(intent);
-    const ceilingAmount = derivedCents !== undefined ? Math.max(amount, derivedCents / 100) : amount;
-    if (ceilingAmount > config.maxAmount) {
-      const q = `⚠️ That's ${fmtMoney(Math.round(ceilingAmount * 100))} — unusually large. Reply *yes* to record it, or rephrase.`;
+  // The draft gate: nothing non-straightforward is written until the sender
+  // says yes. The model's flag is one input; a photo, an amount the sender
+  // never typed, and a huge amount force a draft regardless.
+  const reason = needsDraft(intent, {
+    flag: input?.confirm === true,
+    userText: tctx.userText,
+    hasImage: tctx.hasImage,
+    force: tctx.forceDraft,
+  });
+  if (reason) {
+    const d = service.draft(intent, exec, reason);
+    if ("draft" in d) {
       return {
-        content: `amount ${ceilingAmount} exceeds the safety threshold — the user has been asked to confirm; nothing was recorded`,
-        needsConfirm: { intent, question: q },
+        content: "drafted — shown to the user for confirmation; NOT recorded yet. Do not call this again; do not say it was saved.",
+        draft: d.draft,
       };
     }
-    // 2. An amount on an EDIT that the sender never actually said is the model
-    //    inventing a figure for an entry they already agreed to — how a confirmed
-    //    ₹5cr silently became ₹50cr in production. Corrections that name their
-    //    number ("it was 200 not 2000") pass straight through. With `payers`,
-    //    EVERY payer amount must be individually licensed by an occurrence in
-    //    the message — one stated "400" licenses exactly one payer of 400,
-    //    not two ([400, 400] against a message saying "400 … 200" is NOT
-    //    licensed). If a total is ALSO stated (newAmount alongside newPayers),
-    //    it's licensed either by its own separate occurrence, OR — for TWO OR
-    //    MORE payers only — by being arithmetically equal to the (already,
-    //    individually licensed) payers' total. That's pure arithmetic over
-    //    numbers each already passed their own occurrence check, so it cannot
-    //    reopen the exploit: [400,400] against "400 … 200" still fails at the
-    //    per-payer check (400 can't license twice) regardless of what
-    //    newAmount is. Restricted to 2+ payers deliberately: with exactly one
-    //    payer, "the total" and "that payer's amount" are the SAME number, so
-    //    the equality would hold trivially and let one stated figure silently
-    //    stand in for BOTH claims — that's the inherent occurrence-counting
-    //    limit the reviewer flagged as fine-as-is, not something to loosen.
-    if (intent.type === "edit_entry") {
-      const stated = statedAmounts(tctx.userText);
-      const licensed = intent.payers?.length
-        ? intent.payers.every((p) => license(stated, p.amount)) &&
-          (intent.amount === undefined ||
-            // `payers.length > 1` is load-bearing, not decorative: with a
-            // single payer, newAmount and that payer's amount are the same
-            // number, so dropping this qualifier would let the equality
-            // hold trivially and re-license a total that was only ever
-            // stated once (already consumed by the per-payer check above).
-            // Covered by the single-payer test in agent.test.ts.
-            (intent.payers.length > 1 && toCents(intent.amount) === payersTotalCents(intent)) ||
-            license(stated, intent.amount))
-        : license(stated, amount);
-      if (!licensed) {
-        const q = `⚠️ You didn't mention an amount — change it to ${fmtMoney(Math.round(amount * 100))}? Reply *yes* to confirm.`;
-        return {
-          content: `the sender's message states no such amount (${amount}) — asked them to confirm; nothing was changed`,
-          needsConfirm: { intent, question: q },
-        };
-      }
-    }
+    // a clarify or error from the dry run: fall through to the normal
+    // result handling below, which turns them into clarify/err outcomes
+    return outcomeFor(name, intent, d.result, tctx);
   }
 
   const result = await service.execute(intent, exec);
+  return outcomeFor(name, intent, result, tctx);
+}
+
+/** A Service result as the tool outcome the loop and the model see. */
+function outcomeFor(name: string, intent: Intent, result: ExecResult, tctx: ToolCtx): ToolOutcome {
+  const { exec, service, ledger } = tctx;
 
   if (result.clarify) {
     return {
