@@ -132,6 +132,9 @@ export class Service {
 
   /** What `intent` would do, without doing it: the result and the history rows it would record. */
   preview(intent: Intent, ctx: ExecContext): { result: ExecResult; rows: ActivityRow[] } {
+    // Only pure-DB writes may be dry-run: others (e.g. remove_attachment) touch the disk, which a rollback can't undo.
+    if (intent.type !== "add_expense" && intent.type !== "edit_entry" && intent.type !== "settle")
+      return { result: { reply: "⚠️ Can't preview that.", error: true }, rows: [] };
     return this.ledger.dryRun(() => {
       const mark = this.ledger.lastActivityId();
       const result = this.runSync(intent, ctx);

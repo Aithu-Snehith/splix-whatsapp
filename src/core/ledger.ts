@@ -279,7 +279,7 @@ export class Ledger {
     return out as T;
   }
 
-/** Groups a user belongs to (active). */
+  /** Groups a user belongs to (active). */
   groupsOf(userJid: string): { jid: string; name: string }[] {
     return this.db
       .prepare(

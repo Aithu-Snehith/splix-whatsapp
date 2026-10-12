@@ -1,10 +1,11 @@
 /** Draft gate + dry-run preview. Run: npm test */
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "./db.js";
 import { Ledger } from "./ledger.js";
+import { AttachmentStore } from "./attachments.js";
 import { Service, type ExecContext } from "./service.js";
 import { needsDraft, draftMessage } from "./draft.js";
 import type { Intent } from "./intents.js";
@@ -60,6 +61,7 @@ assert.ok("draft" in d);
 const text = (d as { draft: { text: string } }).draft.text;
 assert.equal(text, "*dinner* ₹1,200 · paid by Snehith\nSplit: Snehith ₹600 · Ravi ₹400 · Anu ₹200\n_2 mains + drinks_");
 const done = await service.execute(intent, inG);
+assert.equal(done.txRef!.id, p.rows[0].txId, "AUTOINCREMENT rolled back: next real write reuses the previewed id");
 const rec = ledger.getExpense(done.txRef!.id)!;
 assert.deepEqual(rec.splits.map((s) => s.shareCents).sort((a, b) => b - a), [60000, 40000, 20000]);
 
@@ -76,6 +78,12 @@ assert.match((big as { draft: { text: string } }).draft.text, /^⚠️ ₹2,50,0
 const ed = service.draft({ type: "edit_entry", ref: `e${rec.id}`, amount: 1500 }, inG, "untyped");
 assert.match((ed as { draft: { text: string } }).draft.text, new RegExp(`^✏️ \\*e${rec.id}\\* · \\*dinner\\* ₹1,200 → ₹1,500`));
 assert.equal(ledger.getExpense(rec.id)!.amountCents, 120000, "edit draft wrote nothing");
+assert.match((ed as { draft: { text: string } }).draft.text, /\nSplit: Snehith ₹\d[\d,.]* · Ravi ₹[\d,.]+ · Anu ₹[\d,.]+/, "edit draft shows the resulting shares");
+
+// 1000 three ways: exact paise, not "equally"
+const third = service.draft(add({ amount: 1000 }), inG, "flag");
+assert.match((third as { draft: { text: string } }).draft.text,
+  /\nSplit: Snehith ₹333\.34 · Ravi ₹333\.33 · Anu ₹333\.33$/m);
 
 // DM draft names the group
 const dmCtx: ExecContext = { chatJid: SNEH, isGroup: false, senderJid: SNEH, mentionedJids: [] };
@@ -93,5 +101,23 @@ assert.equal(draftMessage([{ intent, text: "A" }]),
   "📝 Check this before I record it:\nA\nReply *yes* to record, *no* to drop, or tell me what to change.");
 assert.equal(draftMessage([{ intent, text: "A" }, { intent, text: "B" }]),
   "📝 Check these before I record them:\n1. A\n2. B\nReply *yes* to record all, *no* to drop, or tell me what to change.");
+
+// preview refuses non-pure-DB intents: a rollback can't restore a deleted file
+{
+  const dir = mkdtempSync(join(tmpdir(), "splix-draft-att-"));
+  const store = new AttachmentStore(join(dir, "files"));
+  const svc = new Service(ledger, store);
+  const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
+  const ph = svc.attachPhoto({ kind: "expense", id: rec.id }, PNG, undefined, inG);
+  assert.ok(ph.attachmentId);
+  const file = ledger.getAttachment(ph.attachmentId!)!.file!;
+  const pv = svc.preview({ type: "remove_attachment", id: ph.attachmentId! }, inG);
+  assert.equal(pv.result.error, true);
+  assert.equal(pv.result.reply, "⚠️ Can't preview that.");
+  assert.deepEqual(pv.rows, []);
+  assert.ok("result" in svc.draft({ type: "remove_attachment", id: ph.attachmentId! }, inG, "flag"));
+  assert.ok(ledger.getAttachment(ph.attachmentId!), "attachment row still live");
+  assert.ok(existsSync(join(dir, "files", file)), "photo file still on disk");
+}
 
 console.log("draft tests passed");

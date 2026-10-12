@@ -110,6 +110,14 @@ export function needsDraft(
 const isExpense = (s: unknown): s is ExpenseSnap => !!s && typeof s === "object" && "description" in s;
 const isSettlement = (s: unknown): s is SettlementSnap => !!s && typeof s === "object" && "fromJid" in s;
 
+/** "Split equally" only when every share is identical; otherwise each person's exact share. */
+function splitLine(a: ExpenseSnap, nameOf: (j: string) => string): string {
+  const per = a.splits[0]?.shareCents ?? 0;
+  return a.splits.every((s) => s.shareCents === per)
+    ? `Split equally: ${a.splits.map((s) => nameOf(s.jid)).join(", ")} (${fmtMoney(per)} each)`
+    : `Split: ${a.splits.map((s) => `${nameOf(s.jid)} ${fmtMoney(s.shareCents)}`).join(" · ")}`;
+}
+
 /** The draft lines for what a dry run would have written. */
 export function renderDraftBody(
   rows: ActivityRow[],
@@ -126,17 +134,12 @@ export function renderDraftBody(
         ? nameOf(a.payers[0].jid)
         : a.payers.map((p) => `${nameOf(p.jid)} ${fmtMoney(p.paidCents)}`).join(" + ");
       lines.push(`*${a.description}* ${fmtMoney(a.amountCents)} · paid by ${paid}`);
-      const per = a.splits[0]?.shareCents ?? 0;
-      const equal = a.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
-      lines.push(
-        equal
-          ? `Split equally: ${a.splits.map((s) => nameOf(s.jid)).join(", ")} (${fmtMoney(per)} each)`
-          : `Split: ${a.splits.map((s) => `${nameOf(s.jid)} ${fmtMoney(s.shareCents)}`).join(" · ")}`
-      );
+      lines.push(splitLine(a, nameOf));
     } else if (row.action === "settle" && isSettlement(row.after)) {
       lines.push(`🤝 ${nameOf(row.after.fromJid)} → ${nameOf(row.after.toJid)} ${fmtMoney(row.after.amountCents)}`);
     } else if (row.action === "edit") {
       lines.push(`✏️ *${ref}*${editDetail(row.before, row.after, nameOf)}`);
+      if (isExpense(row.after)) lines.push(splitLine(row.after, nameOf));
     }
   }
   if (extras.breakdown) lines.push(`_${extras.breakdown}_`);
