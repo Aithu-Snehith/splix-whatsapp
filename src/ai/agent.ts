@@ -22,6 +22,8 @@ export interface AgentResult {
   reply?: string;
   /** Last write's entry, for anchoring the sent confirmation message. */
   txRef?: { kind: "expense" | "settlement"; id: number };
+  /** Every write's entry, in order — the handler keeps the bill photo on each. */
+  txRefs?: { kind: "expense" | "settlement"; id: number }[];
   toGroup?: { jid: string; name: string; text: string };
   /** Loop stopped to ask "who did you mean?" — handler stashes this. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent };
@@ -55,6 +57,7 @@ export async function runAgent(
 
   const confirmations: string[] = [];
   let txRef: AgentResult["txRef"];
+  const txRefs: NonNullable<AgentResult["txRefs"]> = [];
   let toGroup: AgentResult["toGroup"];
   let closing: string | undefined;
   let totalIn = 0;
@@ -150,7 +153,10 @@ export async function runAgent(
           continue;
         }
         if (outcome.confirmation) confirmations.push(outcome.confirmation);
-        if (outcome.txRef) txRef = outcome.txRef;
+        if (outcome.txRef) {
+          txRef = outcome.txRef;
+          txRefs.push(outcome.txRef);
+        }
         if (outcome.toGroup) toGroup = outcome.toGroup;
         results.push({ id: call.id, content: outcome.content, isError: outcome.isError });
       }
@@ -159,7 +165,7 @@ export async function runAgent(
         // Ask now; the pending flow in the handler resumes the stashed intent on answer.
         const reply = [...confirmations, pauseQuestion].filter(Boolean).join("\n\n");
         console.log(`[agent] done iters=${iter} tokens=${totalIn}/${totalOut} outcome=${clarify ? "clarify" : "confirm"}`);
-        return { reply, txRef, toGroup, clarify, needsConfirm };
+        return { reply, txRef, txRefs: txRefs.length ? txRefs : undefined, toGroup, clarify, needsConfirm };
       }
 
       turns.push({ role: "tool", results });
@@ -177,5 +183,5 @@ export async function runAgent(
 
   console.log(`[agent] done tokens=${totalIn}/${totalOut} confirmations=${confirmations.length}`);
   const reply = [...confirmations, closing ? sanitize(closing) : undefined].filter(Boolean).join("\n\n");
-  return { reply: reply || undefined, txRef, toGroup };
+  return { reply: reply || undefined, txRef, txRefs: txRefs.length ? txRefs : undefined, toGroup };
 }

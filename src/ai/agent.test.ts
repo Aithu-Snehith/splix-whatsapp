@@ -729,4 +729,17 @@ const toolTurns = (call: ChatCall) =>
   assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 90000);
 }
 
+// ---- txRefs: every write's entry, in order ----
+{
+  const mock = new MockAdapter([
+    calls([
+      { id: "t1", name: "add_expense", input: { amount: 100, description: "tea", payer: "me", participants: "all", splitMode: "equal" } },
+      { id: "t2", name: "settle", input: { to: "Ravi", amount: 50 } },
+    ]),
+    end(),
+  ]);
+  const res = await runAgent("paid 100 for tea, and I paid Ravi 50", promptCtx, execCtx, deps(mock));
+  assert.deepEqual(res?.txRefs?.map((r) => r.kind), ["expense", "settlement"]);
+}
+
 console.log("✅ all agent tests passed");

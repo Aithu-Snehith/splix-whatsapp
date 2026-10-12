@@ -82,3 +82,13 @@ export function parseCommand(text: string): Intent | null {
       return { type: "help" };
   }
 }
+
+/**
+ * "note: paid by card" (replying to a confirmation) or "note e42: …" /
+ * "note on s7 - …". Deterministic — a note never needs the LLM.
+ */
+export function parseNote(text: string): Intent | null {
+  const m = text.trim().match(/^note(?:\s+(?:on|for|to))?(?:\s+#?([es]\s?\d+))?\s*[:\-–]\s*([\s\S]+)$/i);
+  if (!m) return null;
+  return { type: "add_note", ...(m[1] ? { ref: m[1].replace(/\s/g, "") } : {}), text: m[2].trim() };
+}

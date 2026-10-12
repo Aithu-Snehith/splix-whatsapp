@@ -10,6 +10,8 @@ import type { WAMessage, WASocket } from "@whiskeysockets/baileys";
 import { openDb } from "../core/db.js";
 import { Ledger } from "../core/ledger.js";
 import { MessageHandler } from "./handler.js";
+import { Service } from "../core/service.js";
+import { AttachmentStore } from "../core/attachments.js";
 
 delete process.env.SPLIX_DEBUG; // .env on this box sets it; keep test output clean
 
@@ -54,7 +56,13 @@ class FakeSock {
 }
 
 const sock = new FakeSock();
-const handler = new MessageHandler(sock as unknown as WASocket, ledger);
+const store = new AttachmentStore(join(mkdtempSync(join(tmpdir(), "splix-handler-files-")), "files"));
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
+let downloads = 0;
+const handler = new MessageHandler(sock as unknown as WASocket, ledger, {
+  service: new Service(ledger, store),
+  download: async () => { downloads++; return JPEG; },
+});
 
 let seq = 0;
 /** A DM from `from`; with `reply`, it quotes an earlier bot message. */
@@ -167,6 +175,21 @@ function group(gjid: string, from: string, text: string, reply?: { stanzaId: str
   } as WAMessage;
 }
 
+/** A group photo from `from`, optionally captioned and replying to a bot message. */
+function photo(gjid: string, from: string, caption: string | undefined, reply?: { stanzaId: string; participant?: string }): WAMessage {
+  const key = { remoteJid: gjid, participant: from, fromMe: false, id: `in-${++seq}` };
+  return {
+    key,
+    message: {
+      imageMessage: {
+        mimetype: "image/jpeg",
+        ...(caption ? { caption } : {}),
+        ...(reply ? { contextInfo: { stanzaId: reply.stanzaId, participant: reply.participant, quotedMessage: { conversation: "✅" } } } : {}),
+      },
+    },
+  } as WAMessage;
+}
+
 // ---- Task 9: DM changes are announced in the group ----
 {
   sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
@@ -198,6 +221,62 @@ function group(gjid: string, from: string, text: string, reply?: { stanzaId: str
   sock.failFor.delete(G);
   assert.ok(ledger.history(G, 50).some((e) => e.description === "juice"));
   assert.match(lastTo(ANU), /Saved, but I couldn't tell \*Goa Trip\*/);
+}
+
+// ---- Attachments: photo replies, notes, removal ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+  await handler.onMessage(group(G, SNEH, "Splix /add 900 dinner")); // groups need addressing
+  const conf = [...sock.sent].reverse().find((s) => s.jid === G && s.text.startsWith("✅"))!;
+  const eid = Number(conf.text.match(/\(e(\d+)/)![1]);
+
+  // A captionless photo replying to the confirmation attaches; the AI is never involved.
+  let n = sock.sent.length;
+  await handler.onMessage(photo(G, RAVI, undefined, { stanzaId: conf.id, participant: BOT }));
+  const added = sock.sent.slice(n).find((s) => s.jid === G)!;
+  assert.equal(added.text, `📎 Photo added to *e${eid}*.`);
+  assert.equal(ledger.photoCount(G, "expense", eid), 1);
+
+  // "wrong" on the 📎 message removes the photo and keeps the expense.
+  await handler.onMessage(group(G, RAVI, "wrong", { stanzaId: added.id, participant: BOT }));
+  assert.equal(lastTo(G), `🗑️ Removed the photo from *e${eid}*.`);
+  assert.equal(ledger.photoCount(G, "expense", eid), 0);
+  assert.ok(ledger.getEntry("expense", eid, G), "the expense must survive");
+
+  // note: replying to the confirmation; then "wrong" on the 🗒️ reply removes only the note.
+  n = sock.sent.length;
+  await handler.onMessage(group(G, ANU, "note: Anu paid by card", { stanzaId: conf.id, participant: BOT }));
+  const noted = sock.sent.slice(n).find((s) => s.jid === G)!;
+  assert.equal(noted.text, `🗒️ Note added to *e${eid}*.`);
+  await handler.onMessage(group(G, ANU, "galat", { stanzaId: noted.id, participant: BOT }));
+  assert.equal(lastTo(G), `🗑️ Removed the note from *e${eid}*.`);
+  assert.ok(ledger.getEntry("expense", eid, G));
+
+  // note by ref, addressed by name; a captioned photo reply keeps the caption.
+  await handler.onMessage(group(G, SNEH, `Splix note e${eid}: includes tip`));
+  assert.equal(lastTo(G), `🗒️ Note added to *e${eid}*.`);
+  await handler.onMessage(photo(G, SNEH, "the bill", { stanzaId: conf.id, participant: BOT }));
+  assert.equal(ledger.attachmentsFor(G, "expense", eid).find((a) => a.type === "photo")?.text, "the bill");
+
+  // A photo that replies to nothing and isn't addressed is ignored, as before.
+  const before = downloads;
+  n = sock.sent.length;
+  await handler.onMessage(photo(G, SNEH, undefined));
+  assert.equal(downloads, before, "unaddressed photos are never downloaded");
+  assert.equal(sock.sent.length, n);
+
+  // From a DM: a photo replying to a DM confirmation attaches and posts a 📝 note in the group.
+  await handler.onMessage(dm(ANU, "/add 200 cab"));
+  const dmConf = [...sock.sent].reverse().find((s) => s.jid === ANU && s.text.startsWith("✅"))!;
+  const cab = Number(dmConf.text.match(/\(e(\d+)/)![1]);
+  n = sock.sent.length;
+  await handler.onMessage({
+    key: { remoteJid: ANU, fromMe: false, id: `in-${++seq}` },
+    message: { imageMessage: { mimetype: "image/jpeg", contextInfo: { stanzaId: dmConf.id, quotedMessage: { conversation: "✅" } } } },
+  } as WAMessage);
+  const out = sock.sent.slice(n);
+  assert.equal(out.find((s) => s.jid === ANU)?.text, `📎 Photo added to *e${cab}*.\n📌 Goa Trip`);
+  assert.match(out.find((s) => s.jid === G)?.text ?? "", new RegExp(`📎 added a photo to e${cab}`));
 }
 
 console.log("handler tests passed");

@@ -3,7 +3,7 @@ import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
 import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext } from "../core/service.js";
 import { groupNotes } from "../core/activity.js";
-import { parseCommand } from "../commands.js";
+import { parseCommand, parseNote } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
 import { makeAdapter } from "../ai/provider.js";
@@ -19,6 +19,10 @@ const CONFIRM_TTL_MS = 2 * 60 * 1000;
 const CHAT_MAX_ENTRIES = 12;
 const CHAT_TTL_MS = 30 * 60 * 1000;
 const CHAT_ENTRY_CHARS = 300;
+
+type TxRef = { kind: "expense" | "settlement"; id: number };
+/** "wrong" on a 📎/🗒️ message: removes that attachment, never the entry. */
+const REMOVE_RE = /^(wrong|galat|tappu|remove( it| this| that)?|delete( it| this| that)?|undo)[.! ]*$/i;
 
 interface PendingClarify {
   intent: Intent;
@@ -42,12 +46,16 @@ export class MessageHandler {
   private adapter = makeAdapter();
   /** Per-chat serialization: a chat's messages are handled strictly in order. */
   private chatQueues = new Map<string, Promise<void>>();
+  /** Media download (injectable for tests). */
+  private download: (msg: WAMessage) => Promise<Buffer>;
 
   constructor(
     private sock: WASocket,
-    private ledger: Ledger
+    private ledger: Ledger,
+    opts: { download?: (msg: WAMessage) => Promise<Buffer>; service?: Service } = {}
   ) {
-    this.service = new Service(ledger);
+    this.service = opts.service ?? new Service(ledger);
+    this.download = opts.download ?? (async (m) => (await downloadMediaMessage(m, "buffer", {})) as Buffer);
   }
 
   /** All JIDs that identify the bot itself (PN + LID forms). */
@@ -179,8 +187,10 @@ export class MessageHandler {
     const chatJid = msg.key.remoteJid;
     if (!chatJid || chatJid === "status@broadcast" || chatJid.endsWith("@newsletter")) return;
 
-    const text = extractText(msg);
-    if (!text) return;
+    // A photo without a caption still matters: it may be a reply that attaches it.
+    const ownImage = msg.message.imageMessage ?? msg.message.ephemeralMessage?.message?.imageMessage;
+    const text = extractText(msg) ?? (ownImage ? "" : undefined);
+    if (text === undefined) return;
 
     const isGroup = isGroupJid(chatJid);
     const senderJid = isGroup
@@ -227,15 +237,20 @@ export class MessageHandler {
     // In a DM, any quote is of this 1:1 chat, and message_refs only holds the
     // bot's own confirmations (looked up per chat) — so don't depend on
     // WhatsApp filling contextInfo.participant for DM quotes.
-    const replyRef =
-      (isReplyToBot || !isGroup) && ctxInfo?.stanzaId
+    const refHit =
+      (isReplyToBot || !isGroup) && ctxInfo?.stanzaId ? this.ledger.lookupMessageRef(ctxInfo.stanzaId) : undefined;
+    const ownHit = refHit && refHit.groupJid === chatJid ? refHit : undefined;
+    // A 📎/🗒️ reply is about that attachment — never about the entry itself,
+    // so "wrong" on it can't delete the expense.
+    const attachmentRef =
+      ownHit?.kind === "attachment"
         ? (() => {
-            const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
-            return hit && hit.groupJid === chatJid && hit.kind !== "attachment"
-              ? { kind: hit.kind, id: hit.txId }
-              : undefined;
+            const a = this.ledger.getAttachment(ownHit.txId);
+            return a ? { id: a.id, entry: { kind: a.kind, id: a.txId } as TxRef } : undefined;
           })()
         : undefined;
+    const replyRef: TxRef | undefined =
+      ownHit && ownHit.kind !== "attachment" ? { kind: ownHit.kind, id: ownHit.txId } : undefined;
     // A message_refs hit in a DM means the quote was the bot's own confirmation.
     let quotedFromBot =
       isReplyToBot || (!isGroup && !!replyRef)
@@ -253,10 +268,32 @@ export class MessageHandler {
       new RegExp(`^@?${config.botName}\\b`, "i").test(text.trim());
 
     const cleanMentions = mentionedJids.filter((j) => !bot.has(bareId(j)));
-    const execCtx = { chatJid, isGroup, senderJid, mentionedJids: cleanMentions, replyRef };
+    const execCtx: ExecContext = { chatJid, isGroup, senderJid, mentionedJids: cleanMentions, replyRef };
 
     // Is this an answer to a pending "who did you mean?" question?
     const pkey = `${chatJid}|${bareId(senderJid)}`;
+
+    // Attachment paths: deterministic, never the LLM.
+    if (attachmentRef && REMOVE_RE.test(cleanText)) {
+      const result = await this.service.execute({ type: "remove_attachment", id: attachmentRef.id }, execCtx);
+      if (result.reply) await this.send(chatJid, result.reply, msg);
+      return;
+    }
+    const photoTarget = ownImage ? (replyRef ?? attachmentRef?.entry) : undefined;
+    if (photoTarget) {
+      const image = await this.downloadImage(msg, ctxInfo, chatJid);
+      const result = image
+        ? this.service.attachPhoto(photoTarget, Buffer.from(image.base64, "base64"), cleanText || undefined, execCtx)
+        : { reply: "⚠️ Couldn't save that photo — try sending it again.", error: true };
+      const sent = await this.send(chatJid, result.reply!, msg);
+      if ("attachmentId" in result && result.attachmentId && sent?.key?.id)
+        this.ledger.rememberMessageRef(sent.key.id, chatJid, "attachment", result.attachmentId);
+      return;
+    }
+    // A note replying to a 📎/🗒️ message is about that message's entry.
+    if (attachmentRef && parseNote(cleanText)) execCtx.replyRef = attachmentRef.entry;
+    // A captionless photo that attaches to nothing is dropped, as before.
+    if (!text) return;
     const pending = this.pendingClarify.get(pkey);
     if (pending && Date.now() - pending.at > CLARIFY_TTL_MS) this.pendingClarify.delete(pkey);
     else if (pending) {
@@ -380,7 +417,10 @@ export class MessageHandler {
       if (a.needsConfirm) {
         this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now(), replyRef: execCtx.replyRef });
       }
-      const sent = await this.deliver(chatJid, a.reply, a.toGroup, msg);
+      // The bill photo is kept on every entry it produced; the confirmation is the receipt.
+      const photoNote = this.keepPhoto(image, a.txRefs ?? [], execCtx);
+      const replyText = photoNote ? `${a.reply ?? ""}\n${photoNote}`.trim() : a.reply;
+      const sent = await this.deliver(chatJid, replyText, a.toGroup, msg);
       if (a.txRef && sent?.key?.id) {
         this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
       }
@@ -404,6 +444,8 @@ export class MessageHandler {
     }
 
     const result = await this.service.execute(intent, execCtx);
+    const photoNote = result.txRef ? this.keepPhoto(image, [result.txRef], execCtx) : undefined;
+    if (photoNote) result.reply = `${result.reply ?? ""}\n${photoNote}`.trim();
     if (process.env.SPLIX_DEBUG && result.reply) {
       console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
     }
@@ -423,6 +465,18 @@ export class MessageHandler {
     if (result.txRef && sent?.key?.id) {
       this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
     }
+    // 🗒️ replies anchor to the note, so "wrong" on them removes only the note.
+    if (result.attachmentId && sent?.key?.id)
+      this.ledger.rememberMessageRef(sent.key.id, chatJid, "attachment", result.attachmentId);
+  }
+
+  /** Keep the photo this message carried on every entry it wrote. Returns a suffix for the reply when it failed. */
+  private keepPhoto(image: ImageInput | undefined, refs: TxRef[], ctx: ExecContext): string | undefined {
+    if (!image || refs.length === 0) return undefined;
+    const bytes = Buffer.from(image.base64, "base64");
+    let failed = false;
+    for (const r of refs) if (this.service.attachPhoto(r, bytes, undefined, ctx).error) failed = true;
+    return failed ? "(photo not saved)" : undefined;
   }
 
   private async parse(
@@ -449,6 +503,8 @@ export class MessageHandler {
       // 1. Deterministic commands always win
       const cmd = parseCommand(stripped);
       if (cmd) return { intent: cmd };
+      const note = parseNote(stripped);
+      if (note) return { intent: note };
 
       // 2. Trivial keywords, no LLM needed
       const lower = stripped.toLowerCase().replace(/[?!. ]+$/g, "");
@@ -530,7 +586,7 @@ export class MessageHandler {
       const direct =
         msg.message?.imageMessage ?? msg.message?.ephemeralMessage?.message?.imageMessage;
       if (direct) {
-        const buf = (await downloadMediaMessage(msg, "buffer", {})) as Buffer;
+        const buf = await this.download(msg);
         return { base64: buf.toString("base64"), mime: direct.mimetype ?? "image/jpeg" };
       }
       const quotedImg = ctxInfo?.quotedMessage?.imageMessage;
@@ -544,7 +600,7 @@ export class MessageHandler {
           },
           message: ctxInfo.quotedMessage,
         } as WAMessage;
-        const buf = (await downloadMediaMessage(wrapped, "buffer", {})) as Buffer;
+        const buf = await this.download(wrapped);
         return { base64: buf.toString("base64"), mime: quotedImg.mimetype ?? "image/jpeg" };
       }
     } catch (err) {
