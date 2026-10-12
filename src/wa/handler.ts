@@ -231,7 +231,9 @@ export class MessageHandler {
       (isReplyToBot || !isGroup) && ctxInfo?.stanzaId
         ? (() => {
             const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
-            return hit && hit.groupJid === chatJid ? { kind: hit.kind, id: hit.txId } : undefined;
+            return hit && hit.groupJid === chatJid && hit.kind !== "attachment"
+              ? { kind: hit.kind, id: hit.txId }
+              : undefined;
           })()
         : undefined;
     // A message_refs hit in a DM means the quote was the bot's own confirmation.

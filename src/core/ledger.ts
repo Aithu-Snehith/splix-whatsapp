@@ -66,22 +66,49 @@ export interface ExpenseSnap {
   splits: { jid: string; shareCents: number }[];
 }
 export interface SettlementSnap { fromJid: string; toJid: string; amountCents: number; note?: string }
-export type ActivityAction = "add" | "settle" | "edit" | "delete" | "undo" | "link_rotate";
+export type EntryKind = "expense" | "settlement";
+export interface AttachmentSnap { attachmentId: number; type: "photo" | "note"; text?: string }
+export type ActivityAction = "add" | "settle" | "edit" | "delete" | "undo" | "link_rotate" | "attach" | "detach";
+type Snap = ExpenseSnap | SettlementSnap | AttachmentSnap;
+export interface Attachment {
+  id: number; groupJid: string; kind: EntryKind; txId: number;
+  type: "photo" | "note"; text?: string; file?: string; mime?: string;
+  addedBy: string; addedAt: number; removed: boolean;
+}
+export type EntryDetail =
+  | { kind: "expense"; id: number; groupJid: string; description: string; amountCents: number;
+      createdAt: number; createdBy: string; deleted: boolean;
+      payers: PayerSpec[]; splits: { userJid: string; shareCents: number }[] }
+  | { kind: "settlement"; id: number; groupJid: string; fromJid: string; toJid: string;
+      amountCents: number; note: string | null; createdAt: number; deleted: boolean };
+
+interface AttachmentDbRow {
+  id: number; group_jid: string; kind: EntryKind; tx_id: number; type: "photo" | "note";
+  text: string | null; file: string | null; mime: string | null; added_by: string; added_at: number; removed: number;
+}
+const toAttachment = (r: AttachmentDbRow): Attachment => ({
+  id: r.id, groupJid: r.group_jid, kind: r.kind, txId: r.tx_id, type: r.type,
+  ...(r.text != null ? { text: r.text } : {}), ...(r.file != null ? { file: r.file } : {}),
+  ...(r.mime != null ? { mime: r.mime } : {}),
+  addedBy: r.added_by, addedAt: r.added_at, removed: r.removed === 1,
+});
+const attachSnap = (a: Attachment): AttachmentSnap => ({ attachmentId: a.id, type: a.type, ...(a.text ? { text: a.text } : {}) });
+
 export interface ActivityRow {
   id: number; groupJid: string; actorJid: string; via: "group" | "dm";
-  action: ActivityAction; kind?: "expense" | "settlement"; txId?: number;
-  before?: ExpenseSnap | SettlementSnap; after?: ExpenseSnap | SettlementSnap;
+  action: ActivityAction; kind?: EntryKind; txId?: number;
+  before?: Snap; after?: Snap;
   at: number; // unix seconds
 }
 
 interface ActivityDbRow {
   id: number; group_jid: string; actor_jid: string; via: "group" | "dm"; action: ActivityAction;
-  kind: "expense" | "settlement" | null; tx_id: number | null;
+  kind: EntryKind | null; tx_id: number | null;
   before_json: string | null; after_json: string | null; at: number;
 }
 
 /** A snapshot that won't parse reads back as undefined — history must never crash a reply. */
-function parseSnap(json: string | null): ExpenseSnap | SettlementSnap | undefined {
+function parseSnap(json: string | null): Snap | undefined {
   if (!json) return undefined;
   try {
     return JSON.parse(json);
@@ -128,9 +155,9 @@ export class Ledger {
     groupJid: string,
     by: Actor,
     action: ActivityAction,
-    entry?: { kind: "expense" | "settlement"; id: number },
-    before?: ExpenseSnap | SettlementSnap,
-    after?: ExpenseSnap | SettlementSnap
+    entry?: { kind: EntryKind; id: number },
+    before?: Snap,
+    after?: Snap
   ) {
     this.upsertUser(by.jid); // actor_jid is a foreign key
     this.db
@@ -582,8 +609,109 @@ export class Ledger {
     return true;
   }
 
+  /** Attach a note or photo to an entry, recording `attach` in the same transaction. */
+  addAttachment(
+    a: { groupJid: string; kind: EntryKind; txId: number; type: "photo" | "note"; text?: string; file?: string; mime?: string },
+    by: Actor
+  ): Attachment {
+    return this.db.transaction(() => {
+      this.upsertUser(by.jid); // added_by is a foreign key
+      const info = this.db
+        .prepare(
+          `INSERT INTO attachments (group_jid, kind, tx_id, type, text, file, mime, added_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(a.groupJid, a.kind, a.txId, a.type, a.text ?? null, a.file ?? null, a.mime ?? null, by.jid);
+      const att = this.getAttachment(Number(info.lastInsertRowid))!;
+      this.record(a.groupJid, by, "attach", { kind: a.kind, id: a.txId }, undefined, attachSnap(att));
+      return att;
+    })();
+  }
+
+  /** Soft-remove one live attachment in this group; undefined when missing, other-group or already removed. */
+  removeAttachment(id: number, groupJid: string, by: Actor): Attachment | undefined {
+    return this.db.transaction(() => {
+      const att = this.getAttachment(id);
+      if (!att || att.groupJid !== groupJid || att.removed) return undefined;
+      this.db.prepare(`UPDATE attachments SET removed = 1 WHERE id = ?`).run(id);
+      this.record(groupJid, by, "detach", { kind: att.kind, id: att.txId }, attachSnap(att), undefined);
+      return att;
+    })();
+  }
+
+  getAttachment(id: number): Attachment | undefined {
+    const r = this.db.prepare(`SELECT * FROM attachments WHERE id = ?`).get(id) as AttachmentDbRow | undefined;
+    return r ? toAttachment(r) : undefined;
+  }
+
+  attachmentsFor(groupJid: string, kind: EntryKind, txId: number): Attachment[] {
+    return (
+      this.db
+        .prepare(`SELECT * FROM attachments WHERE group_jid = ? AND kind = ? AND tx_id = ? AND removed = 0 ORDER BY id`)
+        .all(groupJid, kind, txId) as AttachmentDbRow[]
+    ).map(toAttachment);
+  }
+
+  photoCount(groupJid: string, kind: EntryKind, txId: number): number {
+    return (
+      this.db
+        .prepare(`SELECT COUNT(*) AS n FROM attachments WHERE group_jid = ? AND kind = ? AND tx_id = ? AND type = 'photo' AND removed = 0`)
+        .get(groupJid, kind, txId) as { n: number }
+    ).n;
+  }
+
+  /** Full entry for the details page — deleted entries included, scoped to the group. */
+  entryDetail(groupJid: string, kind: EntryKind, id: number): EntryDetail | undefined {
+    if (kind === "expense") {
+      const e = this.db
+        .prepare(`SELECT id, group_jid, amount_cents, description, created_by, created_at, deleted FROM expenses WHERE id = ? AND group_jid = ?`)
+        .get(id, groupJid) as
+        | { id: number; group_jid: string; amount_cents: number; description: string; created_by: string; created_at: number; deleted: number }
+        | undefined;
+      if (!e) return undefined;
+      const payers = this.db
+        .prepare(`SELECT user_jid, paid_cents FROM expense_payers WHERE expense_id = ? ORDER BY paid_cents DESC`)
+        .all(id) as { user_jid: string; paid_cents: number }[];
+      const splits = this.db
+        .prepare(`SELECT user_jid, share_cents FROM expense_splits WHERE expense_id = ? ORDER BY rowid`)
+        .all(id) as { user_jid: string; share_cents: number }[];
+      return {
+        kind: "expense", id: e.id, groupJid: e.group_jid, description: e.description, amountCents: e.amount_cents,
+        createdAt: e.created_at, createdBy: e.created_by, deleted: e.deleted === 1,
+        payers: payers.map((p) => ({ userJid: p.user_jid, paidCents: p.paid_cents })),
+        splits: splits.map((s) => ({ userJid: s.user_jid, shareCents: s.share_cents })),
+      };
+    }
+    const s = this.db
+      .prepare(`SELECT id, group_jid, from_jid, to_jid, amount_cents, note, created_at, deleted FROM settlements WHERE id = ? AND group_jid = ?`)
+      .get(id, groupJid) as
+      | { id: number; group_jid: string; from_jid: string; to_jid: string; amount_cents: number; note: string | null; created_at: number; deleted: number }
+      | undefined;
+    if (!s) return undefined;
+    return {
+      kind: "settlement", id: s.id, groupJid: s.group_jid, fromJid: s.from_jid, toJid: s.to_jid,
+      amountCents: s.amount_cents, note: s.note, createdAt: s.created_at, deleted: s.deleted === 1,
+    };
+  }
+
+  /** One entry's own history, oldest first. */
+  activityForEntry(groupJid: string, kind: EntryKind, id: number): ActivityRow[] {
+    return (
+      this.db
+        .prepare(`SELECT * FROM activity_log WHERE group_jid = ? AND kind = ? AND tx_id = ? ORDER BY id`)
+        .all(groupJid, kind, id) as ActivityDbRow[]
+    ).map(toActivityRow);
+  }
+
+  /** Every change after a bookmark, any actor, oldest first. */
+  activityAfter(afterId: number): ActivityRow[] {
+    return (
+      this.db.prepare(`SELECT * FROM activity_log WHERE id > ? ORDER BY id`).all(afterId) as ActivityDbRow[]
+    ).map(toActivityRow);
+  }
+
   /** Map a bot confirmation message to the entry it confirms (survives restarts). */
-  rememberMessageRef(msgId: string, groupJid: string, kind: "expense" | "settlement", txId: number) {
+  rememberMessageRef(msgId: string, groupJid: string, kind: EntryKind | "attachment", txId: number) {
     this.db
       .prepare(
         `INSERT INTO message_refs (msg_id, group_jid, kind, tx_id) VALUES (?, ?, ?, ?)
@@ -592,7 +720,7 @@ export class Ledger {
       .run(msgId, groupJid, kind, txId);
   }
 
-  lookupMessageRef(msgId: string): { groupJid: string; kind: "expense" | "settlement"; txId: number } | undefined {
+  lookupMessageRef(msgId: string): { groupJid: string; kind: EntryKind | "attachment"; txId: number } | undefined {
     return this.db
       .prepare(`SELECT group_jid AS groupJid, kind, tx_id AS txId FROM message_refs WHERE msg_id = ?`)
       .get(msgId) as ReturnType<Ledger["lookupMessageRef"]>;

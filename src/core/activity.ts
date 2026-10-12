@@ -3,11 +3,13 @@
  * change is shown: the group note for DM changes, the `changes` reply and the
  * web ledger. One formatter, so the three can never word a change differently.
  */
-import { fmtMoney, type ActivityRow, type ExpenseSnap, type SettlementSnap } from "./ledger.js";
+import { fmtMoney, type ActivityRow, type AttachmentSnap, type ExpenseSnap, type SettlementSnap } from "./ledger.js";
 
 export type NameOf = (jid: string) => string;
 
 const isExpense = (s: unknown): s is ExpenseSnap => !!s && typeof s === "object" && "description" in s;
+const isAttachment = (s: unknown): s is AttachmentSnap => !!s && typeof s === "object" && "attachmentId" in s;
+const quoted = (t?: string) => (t ? ` · “${t}”` : "");
 const isSettlement = (s: unknown): s is SettlementSnap => !!s && typeof s === "object" && "fromJid" in s;
 
 const refOf = (row: ActivityRow) =>
@@ -28,7 +30,7 @@ const withSummary = (head: string, snap: unknown, nameOf: NameOf) => {
 };
 
 /** What an edit changed — only the fields that differ. */
-function editDetail(b: unknown, a: unknown, nameOf: NameOf): string {
+export function editDetail(b: unknown, a: unknown, nameOf: NameOf): string {
   if (isExpense(b) && isExpense(a)) {
     const parts: string[] = [];
     if (b.amountCents !== a.amountCents) parts.push(`${fmtMoney(b.amountCents)} → ${fmtMoney(a.amountCents)}`);
@@ -75,6 +77,16 @@ export function describeActivity(row: ActivityRow, nameOf: NameOf): string {
       return withSummary(`↩️ undid ${ref}`, row.before, nameOf);
     case "link_rotate":
       return "🔄 made a new dashboard link";
+    case "attach": {
+      const a = row.after;
+      if (isAttachment(a))
+        return a.type === "photo" ? `📎 added a photo to ${ref}${quoted(a.text)}` : `🗒️ noted on ${ref}${quoted(a.text)}`;
+      return `📎 attached to ${ref}`;
+    }
+    case "detach": {
+      const b = row.before;
+      return `🗑️ removed a ${isAttachment(b) && b.type === "note" ? "note" : "photo"} from ${ref}`;
+    }
     default:
       return `${(row as ActivityRow).action} ${refOf(row)}`.trim();
   }

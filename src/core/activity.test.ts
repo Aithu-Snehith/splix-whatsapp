@@ -98,4 +98,28 @@ assert.doesNotMatch(describeActivityWithMeta(row({ via: "group", after: hotel(10
   assert.equal(groupNotes([row({ action: "undo", before: hotel(100) })], nameOf, "Ravi")[0].anchor, undefined);
 }
 
+{
+  const base = { id: 1, groupJid: "g", actorJid: "a", via: "group" as const, kind: "expense" as const, txId: 42, at: 0 };
+  assert.equal(
+    describeActivity({ ...base, action: "attach", after: { attachmentId: 3, type: "photo" } }, nameOf),
+    "📎 added a photo to e42"
+  );
+  assert.equal(
+    describeActivity({ ...base, action: "attach", after: { attachmentId: 3, type: "photo", text: "bill" } }, nameOf),
+    "📎 added a photo to e42 · “bill”"
+  );
+  assert.equal(
+    describeActivity({ ...base, action: "attach", after: { attachmentId: 4, type: "note", text: "card" } }, nameOf),
+    "🗒️ noted on e42 · “card”"
+  );
+  assert.equal(
+    describeActivity({ ...base, action: "detach", before: { attachmentId: 3, type: "photo" } }, nameOf),
+    "🗑️ removed a photo from e42"
+  );
+  assert.equal(
+    describeActivity({ ...base, action: "detach", before: { attachmentId: 4, type: "note", text: "card" } }, nameOf),
+    "🗑️ removed a note from e42"
+  );
+}
+
 console.log("activity tests passed");
