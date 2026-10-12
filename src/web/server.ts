@@ -77,12 +77,12 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }, token:
     ...ledger.history(group.jid, 50).map((e) => ({
       at: e.createdAt,
       html: `<span class="ico">💸</span><span class="what"><b>${esc(e.description)}</b> — paid by ${esc(ledger.payerNames(e.payers))} <span class="ref">e${e.id}</span></span><span class="amt">${fmtMoney(e.amountCents)}</span>`,
-      href: `/g/${token}/e/${e.id}`,
+      entry: ledger.entryDetail(group.jid, "expense", e.id),
     })),
     ...ledger.settlementHistory(group.jid, 50).map((s) => ({
       at: s.createdAt,
       html: `<span class="ico">🤝</span><span class="what">${name(s.fromJid)} paid ${name(s.toJid)} <span class="ref">s${s.id}</span></span><span class="amt">${fmtMoney(s.amountCents)}</span>`,
-      href: `/g/${token}/s/${s.id}`,
+      entry: ledger.entryDetail(group.jid, "settlement", s.id),
     })),
   ]
     .sort((a, b) => b.at - a.at)
@@ -109,7 +109,12 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }, token:
     activity.length === 0
       ? `<p class="empty">No activity yet</p>`
       : activity
-          .map((a) => `<a class="rowlink" href="${a.href}"><div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div></a>`)
+          .map((a) => {
+            const row = `<div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div>`;
+            return a.entry
+              ? `<details id="${a.entry.kind === "expense" ? "e" : "s"}${a.entry.id}"><summary>${row}</summary>${renderDropdown(ledger, group, token, a.entry)}</details>`
+              : row;
+          })
           .join("");
 
   const changes = ledger.activityFor(group.jid, 50);
@@ -187,15 +192,30 @@ ${og ? `<meta property="og:title" content="${og.title}">
   .photos img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:10px; border:1px solid var(--line) }
   .caption { color:var(--muted); font-size:.8rem }
   .back { color:var(--accent); text-decoration:none; font-size:.9rem }
+  details { border-top:1px solid var(--line) }
+  details:first-of-type { border-top:none }
+  details > summary { list-style:none; cursor:pointer }
+  details > summary::-webkit-details-marker { display:none }
+  details > summary .row { border-top:none }
+  details > summary .what::after { content:" ▸"; color:var(--muted); font-size:.75rem }
+  details[open] > summary .what::after { content:" ▾" }
+  .drop { padding:2px 0 12px 14px; border-left:2px solid var(--line); margin:0 0 4px 4px }
+  .drop h3 { font-size:.72rem; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin:10px 0 2px }
+  .drop .row { padding:5px 0; font-size:.92rem }
+  .drop .row:first-of-type { border-top:none }
+  .dropfoot { color:var(--muted); font-size:.78rem; margin-top:10px }
+  .dropfoot a { color:var(--accent); text-decoration:none }
 </style></head><body><div class="wrap">
 ${body}
 </div></body></html>`;
 }
 
-function renderEntry(ledger: Ledger, group: { jid: string; name: string }, token: string, entry: EntryDetail): string {
+type Part = { title: string; html: string };
+
+/** Shared by the entry page and the Activity dropdown so the two never disagree. */
+function entryParts(ledger: Ledger, group: { jid: string; name: string }, token: string, entry: EntryDetail) {
   const name = (jid: string) => esc(ledger.displayName(jid));
   const tag = `${entry.kind === "expense" ? "e" : "s"}${entry.id}`;
-  const day = fmtDay(entry.createdAt);
   const rows = (items: [string, string][]) =>
     items.map(([l, r]) => `<div class="row"><span>${l}</span><span class="amt">${r}</span></div>`).join("");
 
@@ -205,44 +225,66 @@ function renderEntry(ledger: Ledger, group: { jid: string; name: string }, token
   const notes = atts.filter((a) => a.type === "note");
   const photos = atts.filter((a) => a.type === "photo");
 
-  let head: string;
-  let sections: string;
+  const parts: Part[] = [];
   if (entry.kind === "expense") {
     const per = entry.splits[0]?.shareCents ?? 0;
     const equal = entry.splits.length > 1 && entry.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
-    head = `<h1>${esc(entry.description)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`;
-    sections =
-      `<section><h2>Paid by</h2>${rows(entry.payers.map((p) => [name(p.userJid), fmtMoney(p.paidCents)]))}</section>` +
-      `<section><h2>Split</h2>${equal ? `<p class="empty">Split equally between ${entry.splits.length}</p>` : ""}${rows(entry.splits.map((s) => [name(s.userJid), fmtMoney(s.shareCents)]))}</section>`;
-  } else {
-    head = `<h1>${name(entry.fromJid)} <span class="arrow">→</span> ${name(entry.toJid)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`;
-    sections = entry.note ? `<section><h2>Note</h2><p>${esc(entry.note)}</p></section>` : "";
+    parts.push({ title: "Paid by", html: rows(entry.payers.map((p) => [name(p.userJid), fmtMoney(p.paidCents)])) });
+    parts.push({
+      title: "Split",
+      html: `${equal ? `<p class="empty">Split equally between ${entry.splits.length}</p>` : ""}${rows(entry.splits.map((s) => [name(s.userJid), fmtMoney(s.shareCents)]))}`,
+    });
+  } else if (entry.note) {
+    parts.push({ title: "Note", html: `<p>${esc(entry.note)}</p>` });
   }
-
-  const noteRows = notes.length
-    ? `<section><h2>Notes</h2>${notes.map((n) => `<div class="row act"><span class="what">${esc(n.text ?? "")}</span><span class="date">${name(n.addedBy)} · ${fmtDay(n.addedAt)}</span></div>`).join("")}</section>`
-    : "";
-  const photoGrid = photos.length
-    ? `<section><h2>Photos</h2><div class="photos">${photos
+  if (notes.length)
+    parts.push({
+      title: "Notes",
+      html: notes.map((n) => `<div class="row act"><span class="what">${esc(n.text ?? "")}</span><span class="date">${name(n.addedBy)} · ${fmtDay(n.addedAt)}</span></div>`).join(""),
+    });
+  if (photos.length)
+    parts.push({
+      title: "Photos",
+      html: `<div class="photos">${photos
         .map((p) => {
           const src = `/g/${token}/a/${p.id}`;
           return `<a href="${src}"><img src="${src}" loading="lazy" alt="${esc(p.text ?? "photo")}"></a>${p.text ? `<div class="caption">${esc(p.text)}</div>` : ""}`;
         })
-        .join("")}</div></section>`
-    : "";
-  const historyRows = history.length
-    ? `<section><h2>History</h2>${history.map((r) => `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`).join("")}</section>`
-    : "";
+        .join("")}</div>`,
+    });
+  if (history.length)
+    parts.push({
+      title: "History",
+      html: history.map((r) => `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`).join(""),
+    });
+
   const loggedBy = entry.kind === "expense" ? (added?.actorJid ?? entry.createdBy) : added?.actorJid;
   const via = added?.via === "dm" ? " (via DM)" : "";
   const footer = `${loggedBy ? `Logged by ${name(loggedBy)}${via} · ` : ""}fix it in chat: reply to the confirmation or use ${tag}`;
+  return { tag, parts, footer };
+}
+
+/** The expanded body of an Activity row. */
+function renderDropdown(ledger: Ledger, group: { jid: string; name: string }, token: string, entry: EntryDetail): string {
+  const { tag, parts, footer } = entryParts(ledger, group, token, entry);
+  return `<div class="drop">${parts.map((p) => `<h3>${p.title}</h3>${p.html}`).join("")}` +
+    `<p class="dropfoot">${footer} · <a href="/g/${token}/${tag[0]}/${entry.id}">Full page →</a></p></div>`;
+}
+
+function renderEntry(ledger: Ledger, group: { jid: string; name: string }, token: string, entry: EntryDetail): string {
+  const name = (jid: string) => esc(ledger.displayName(jid));
+  const { tag, parts, footer } = entryParts(ledger, group, token, entry);
+  const day = fmtDay(entry.createdAt);
+  const head =
+    entry.kind === "expense"
+      ? `<h1>${esc(entry.description)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`
+      : `<h1>${name(entry.fromJid)} <span class="arrow">→</span> ${name(entry.toJid)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`;
 
   return shell(
     `${tag} — ${esc(group.name)}`,
     `<header><a class="back" href="/g/${token}">← ${esc(group.name)}</a>${head}</header>` +
       (entry.deleted ? `<div class="banner">Deleted — no longer counted in balances</div>` : "") +
-      sections + noteRows + photoGrid + historyRows +
+      parts.map((p) => `<section><h2>${p.title}</h2>${p.html}</section>`).join("") +
       `<footer>${footer}</footer>`
   );
 }
-
