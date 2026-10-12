@@ -112,7 +112,7 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }, token:
           .map((a) => {
             const row = `<div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div>`;
             return a.entry
-              ? `<details id="${a.entry.kind === "expense" ? "e" : "s"}${a.entry.id}"><summary>${row}</summary>${renderDropdown(ledger, group, token, a.entry)}</details>`
+              ? `<details id="${a.entry.kind === "expense" ? "e" : "s"}${a.entry.id}"><summary>${row.replace(/<\/div>$/, '<span class="chev" aria-hidden="true"></span></div>')}</summary>${renderDropdown(ledger, group, token, a.entry)}</details>`
               : row;
           })
           .join("");
@@ -197,8 +197,16 @@ ${og ? `<meta property="og:title" content="${og.title}">
   details > summary { list-style:none; cursor:pointer }
   details > summary::-webkit-details-marker { display:none }
   details > summary .row { border-top:none }
-  details > summary .what::after { content:" ▸"; color:var(--muted); font-size:.75rem }
-  details[open] > summary .what::after { content:" ▾" }
+  details > summary { -webkit-tap-highlight-color:transparent; border-radius:10px; margin:0 -8px; padding:0 8px }
+  details > summary .row { align-items:center }
+  .chev { flex:none; width:28px; height:28px; border-radius:50%; background:var(--line);
+          display:inline-flex; align-items:center; justify-content:center }
+  .chev::before { content:""; width:7px; height:7px; border:solid var(--muted); border-width:0 2px 2px 0;
+                  transform:translateY(-2px) rotate(45deg); transition:transform .15s }
+  details[open] > summary { background:var(--line) }
+  details[open] > summary .chev { background:var(--accent) }
+  details[open] > summary .chev::before { border-color:var(--card); transform:translateY(2px) rotate(-135deg) }
+  @media (hover:hover) { details > summary:hover .chev { background:var(--accent) } details > summary:hover .chev::before { border-color:var(--card) } }
   .drop { padding:2px 0 12px 14px; border-left:2px solid var(--line); margin:0 0 4px 4px }
   .drop h3 { font-size:.72rem; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin:10px 0 2px }
   .drop .row { padding:5px 0; font-size:.92rem }
