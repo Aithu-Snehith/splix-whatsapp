@@ -1,5 +1,10 @@
 import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
+
+/** The DM confirmation for a reminder; the transport swaps in the failure line if the post fails. */
+export const reminderPostedLine = (groupName: string) => `Posted a reminder in *${groupName}* ✅`;
+export const reminderFailedLine = (groupName: string) =>
+  `⚠️ Couldn't post the reminder in *${groupName}* — am I still in that group?`;
 import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
@@ -17,7 +22,7 @@ export interface ExecContext {
 export interface ExecResult {
   reply?: string;
   /** Additional message to post into a group (e.g. DM-triggered reminder). */
-  toGroup?: { jid: string; text: string };
+  toGroup?: { jid: string; name: string; text: string };
   /**
    * Set when a person reference couldn't be resolved and the bot asked the
    * sender to clarify. The handler stashes the intent and, when the sender
@@ -709,7 +714,7 @@ export class Service {
     );
     const text = `🔔 *Gentle reminder — pending dues:*\n${lines.join("\n")}\n_Say "I paid <name> <amount>" once done._`;
     if (ctx.isGroup) return { reply: text };
-    return { reply: `Posted a reminder in *${group.name}* ✅`, toGroup: { jid: group.jid, text } };
+    return { reply: reminderPostedLine(group.name), toGroup: { jid: group.jid, name: group.name, text } };
   }
 
   private overall(ctx: ExecContext): ExecResult {

@@ -217,7 +217,7 @@ export interface ToolOutcome {
   /** User-visible confirmation line (write tools) — shown verbatim. */
   confirmation?: string;
   txRef?: { kind: "expense" | "settlement"; id: number };
-  toGroup?: { jid: string; text: string };
+  toGroup?: { jid: string; name: string; text: string };
   /** Unresolvable person reference: the loop aborts and the handler asks. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent; question: string };
   /** Suspiciously large amount: nothing was written; the handler asks for a "yes". */

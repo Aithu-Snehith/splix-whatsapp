@@ -116,4 +116,25 @@ for (const participant of [BOT, undefined]) {
   assert.equal(ledger.settlementHistory(G, 100).length, before + 1);
 }
 
+// ---- Task 4: remind from DM — truthful when the group post fails ----
+{
+  ledger.addExpense({
+    groupJid: H, payers: [{ userJid: KIRAN, paidCents: 40000 }], amountCents: 40000,
+    description: "groceries", createdBy: KIRAN, split: { participants: [SNEH, KIRAN], mode: "equal" },
+  });
+  sock.failFor.add(H);
+  await handler.onMessage(dm(SNEH, "/remind Flat 402"));
+  assert.match(lastTo(SNEH), /Couldn't post the reminder in \*Flat 402\*/, lastTo(SNEH));
+  assert.doesNotMatch(lastTo(SNEH), /Posted a reminder/);
+
+  sock.failFor.delete(H);
+  const n = sock.sent.length;
+  await handler.onMessage(dm(SNEH, "/remind Flat 402"));
+  const after = sock.sent.slice(n);
+  assert.equal(after[0]?.jid, H, "group post goes out first");
+  assert.match(after[0]?.text ?? "", /Gentle reminder/);
+  assert.equal(after[1]?.jid, SNEH);
+  assert.match(after[1]?.text ?? "", /Posted a reminder in \*Flat 402\* ✅/);
+}
+
 console.log("handler tests passed");

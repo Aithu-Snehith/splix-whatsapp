@@ -1,7 +1,7 @@
 import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata } from "@whiskeysockets/baileys";
 import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
-import { Service, helpText, type ExecContext } from "../core/service.js";
+import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext } from "../core/service.js";
 import { parseCommand } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
@@ -313,13 +313,10 @@ export class MessageHandler {
       if (a.needsConfirm) {
         this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now() });
       }
-      if (a.reply) {
-        const sent = await this.send(chatJid, a.reply, msg);
-        if (a.txRef && sent?.key?.id) {
-          this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
-        }
+      const sent = await this.deliver(chatJid, a.reply, a.toGroup, msg);
+      if (a.txRef && sent?.key?.id) {
+        this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
       }
-      if (a.toGroup) await this.send(a.toGroup.jid, a.toGroup.text);
       return;
     }
 
@@ -353,15 +350,12 @@ export class MessageHandler {
         replyRef: execCtx.replyRef,
       });
     }
-    if (result.reply) {
-      const sent = await this.send(chatJid, result.reply, msg);
-      // Anchor the confirmation to its ledger entry so future replies to it
-      // target exactly that entry.
-      if (result.txRef && sent?.key?.id) {
-        this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
-      }
+    const sent = await this.deliver(chatJid, result.reply, result.toGroup, msg);
+    // Anchor the confirmation to its ledger entry so future replies to it
+    // target exactly that entry.
+    if (result.txRef && sent?.key?.id) {
+      this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
     }
-    if (result.toGroup) await this.send(result.toGroup.jid, result.toGroup.text);
   }
 
   private async parse(
@@ -488,6 +482,29 @@ export class MessageHandler {
       console.error("image download failed:", err);
     }
     return undefined;
+  }
+
+  /**
+   * Post to the other group FIRST, then tell the sender what actually
+   * happened — a failed post (e.g. the bot was removed) must not leave a
+   * "posted ✅" behind.
+   */
+  private async deliver(
+    chatJid: string,
+    reply: string | undefined,
+    toGroup: { jid: string; name: string; text: string } | undefined,
+    quoted: WAMessage
+  ) {
+    let text = reply;
+    if (toGroup) {
+      try {
+        await this.send(toGroup.jid, toGroup.text);
+      } catch (err) {
+        console.error(`post to ${toGroup.jid} failed:`, err);
+        text = text?.replace(reminderPostedLine(toGroup.name), reminderFailedLine(toGroup.name));
+      }
+    }
+    return text ? this.send(chatJid, text, quoted) : undefined;
   }
 
   private async send(jid: string, text: string, quoted?: WAMessage) {

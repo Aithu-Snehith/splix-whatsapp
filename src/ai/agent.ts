@@ -22,7 +22,7 @@ export interface AgentResult {
   reply?: string;
   /** Last write's entry, for anchoring the sent confirmation message. */
   txRef?: { kind: "expense" | "settlement"; id: number };
-  toGroup?: { jid: string; text: string };
+  toGroup?: { jid: string; name: string; text: string };
   /** Loop stopped to ask "who did you mean?" — handler stashes this. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent };
   /** Loop stopped on a suspiciously large amount — handler stashes and asks for "yes". */
