@@ -152,4 +152,52 @@ for (const participant of [BOT, undefined]) {
   assert.ok(ledger.groupsOf(RAVI).some((g) => g.jid === G));
 }
 
+/** A group message from `from`; with `reply`, it quotes an earlier bot message. */
+function group(gjid: string, from: string, text: string, reply?: { stanzaId: string; participant?: string }): WAMessage {
+  const key = { remoteJid: gjid, participant: from, fromMe: false, id: `in-${++seq}` };
+  if (!reply) return { key, message: { conversation: text } } as WAMessage;
+  return {
+    key,
+    message: {
+      extendedTextMessage: {
+        text,
+        contextInfo: { stanzaId: reply.stanzaId, participant: reply.participant, quotedMessage: { conversation: "📝" } },
+      },
+    },
+  } as WAMessage;
+}
+
+// ---- Task 9: DM changes are announced in the group ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+
+  // A DM add → DM reply first, then one note in the group.
+  let n = sock.sent.length;
+  await handler.onMessage(dm(ANU, "/add 300 pizza")); // Anu is only in Goa Trip
+  let out = sock.sent.slice(n);
+  assert.equal(out[0]?.jid, ANU);
+  const note = out.find((s) => s.jid === G);
+  assert.ok(note, "group should get a note");
+  assert.match(note!.text, /^📝 \*Anu\* \(via DM\):\n➕ added e\d+ · \*pizza\* ₹300, paid by Anu$/);
+  const eid = Number(note!.text.match(/added e(\d+)/)![1]);
+
+  // Replying /undo to the note in the group removes that entry; a group change posts no note.
+  n = sock.sent.length;
+  await handler.onMessage(group(G, RAVI, "/undo", { stanzaId: note!.id, participant: BOT }));
+  assert.equal(ledger.getEntry("expense", eid, G), undefined);
+  assert.ok(!sock.sent.slice(n).some((s) => s.text.startsWith("📝")));
+
+  // A DM that changes nothing posts nothing to the group.
+  n = sock.sent.length;
+  await handler.onMessage(dm(ANU, "/balance"));
+  assert.ok(sock.sent.slice(n).every((s) => s.jid === ANU));
+
+  // The note can't be posted → the change stays, the sender is told.
+  sock.failFor.add(G);
+  await handler.onMessage(dm(ANU, "/add 120 juice"));
+  sock.failFor.delete(G);
+  assert.ok(ledger.history(G, 50).some((e) => e.description === "juice"));
+  assert.match(lastTo(ANU), /Saved, but I couldn't tell \*Goa Trip\*/);
+}
+
 console.log("handler tests passed");

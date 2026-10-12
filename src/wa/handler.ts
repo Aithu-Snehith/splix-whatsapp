@@ -2,6 +2,7 @@ import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata
 import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
 import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext } from "../core/service.js";
+import { groupNotes } from "../core/activity.js";
 import { parseCommand } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
@@ -119,12 +120,52 @@ export class MessageHandler {
     const key = msg.key.remoteJid ?? "global";
     const prev = this.chatQueues.get(key) ?? Promise.resolve();
     const run = prev.then(
-      () => this.handleMessage(msg),
-      () => this.handleMessage(msg)
+      () => this.handleAndMirror(msg),
+      () => this.handleAndMirror(msg)
     );
     // The stored tail must never reject, or the whole queue would stick.
     this.chatQueues.set(key, run.then(() => undefined, () => undefined));
     return run;
+  }
+
+  /**
+   * Handle a message; if it was a DM, tell each affected group what the
+   * sender changed. Rows are collected afterwards (by actor + via='dm'), so
+   * every write path is covered: agent tool calls, "yes" confirmations and
+   * clarify answers alike. One chat's messages run one at a time, so the
+   * bookmark can't pick up another message's writes.
+   */
+  private async handleAndMirror(msg: WAMessage): Promise<void> {
+    const chatJid = msg.key.remoteJid;
+    const isDm = !!chatJid && !msg.key.fromMe && !isGroupJid(chatJid) &&
+      chatJid !== "status@broadcast" && !chatJid.endsWith("@newsletter");
+    const mark = isDm ? this.ledger.lastActivityId() : 0;
+    try {
+      await this.handleMessage(msg);
+    } finally {
+      if (isDm) await this.mirrorDmChanges(chatJid!, canonicalJid(msg.key.remoteJidAlt, chatJid!), mark);
+    }
+  }
+
+  private async mirrorDmChanges(chatJid: string, senderJid: string, mark: number) {
+    const rows = this.ledger.activitySince(mark, senderJid, "dm");
+    if (rows.length === 0) return;
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    for (const note of groupNotes(rows, nameOf, nameOf(senderJid))) {
+      try {
+        const sent = await this.send(note.groupJid, note.text);
+        if (note.anchor && sent?.key?.id)
+          this.ledger.rememberMessageRef(sent.key.id, note.groupJid, note.anchor.kind, note.anchor.txId);
+      } catch (err) {
+        console.error(`DM change note to ${note.groupJid} failed:`, err);
+        const name = this.ledger.groupsOf(senderJid).find((g) => g.jid === note.groupJid)?.name ?? "the group";
+        try {
+          await this.send(chatJid, `⚠️ Saved, but I couldn't tell *${name}* — am I still in it?`);
+        } catch {
+          /* the DM itself is unreachable — nothing more to do */
+        }
+      }
+    }
   }
 
   private async handleMessage(msg: WAMessage): Promise<void> {
