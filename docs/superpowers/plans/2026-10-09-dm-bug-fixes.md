@@ -1105,7 +1105,9 @@ Then pass `this.actor(ctx)` as the new last argument at every write call. There 
 - [ ] **Step 8: Update the existing tests mechanically.** In each test file, add right after the user constants: `const BY = { jid: SNEH, via: "group" } as const;`. Files: `src/core/ledger.test.ts`, `src/ai/agent.test.ts`, `src/web/server.test.ts`, `src/core/dm.test.ts`, `src/wa/handler.test.ts`. Then append `, BY` to every direct write call:
 
 ```bash
-perl -0pi -e 's/(ledger\.(?:addExpense|addSettlement)\(\{.*?\}\))/substr($1,0,-1) . ", BY)"/gse' \
+# [^;]*? keeps each match inside one statement: calls that already pass an
+# actor end in "}, by)" and must not be matched (or spanned across).
+perl -0pi -e 's/(ledger\.(?:addExpense|addSettlement)\(\{[^;]*?\}\))/substr($1,0,-1) . ", BY)"/gse' \
   src/core/ledger.test.ts src/ai/agent.test.ts src/web/server.test.ts src/core/dm.test.ts src/wa/handler.test.ts
 npx tsc --noEmit
 ```
