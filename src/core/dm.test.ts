@@ -143,4 +143,29 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   assert.deepEqual(ledger.activitySince(mark, KIRAN, "group").map((r) => r.groupJid), [H]);
 }
 
+// ---- Task 8: changes ----
+{
+  await service.execute(
+    { type: "add_expense", amount: 900, description: "kayak", payer: "me", participants: "all", splitMode: "equal", groupName: "Goa" },
+    dmCtx(SNEH)
+  );
+  const r = await service.execute({ type: "changes", groupName: "Goa" }, dmCtx(SNEH));
+  assert.match(r.reply ?? "", /\*Changes — Goa Trip\*/);
+  assert.match(r.reply ?? "", /Snehith \(DM\) ➕ added e\d+ · \*kayak\* ₹900/);
+  assert.match(r.reply ?? "", /History is recorded from \d{1,2} \w{3}/);
+
+  // two groups, none named → asks
+  assert.match((await service.execute({ type: "changes" }, dmCtx(SNEH))).reply ?? "", /Which group/);
+
+  // not a member → nothing from that group leaks
+  const r3 = await service.execute({ type: "changes", groupName: "Goa" }, dmCtx(KIRAN));
+  assert.ok(r3.error || r3.clarify, r3.reply);
+  assert.doesNotMatch(r3.reply ?? "", /kayak|Goa Trip/);
+
+  // in a group: no name needed; limit respected; nonsense limit falls back to 10
+  const lines = (s?: string) => (s ?? "").split("\n").filter((l) => /^\d{1,2} \w{3} · /.test(l));
+  assert.equal(lines((await service.execute({ type: "changes", limit: 1 }, groupCtx(G, RAVI))).reply).length, 1);
+  assert.ok(lines((await service.execute({ type: "changes", limit: NaN }, groupCtx(G, RAVI))).reply).length >= 1);
+}
+
 console.log("dm tests passed");

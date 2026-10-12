@@ -9,6 +9,7 @@ import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent,
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
 import { config } from "../config.js";
+import { describeActivityWithMeta, fmtDay } from "./activity.js";
 
 export interface ExecContext {
   chatJid: string;
@@ -131,6 +132,8 @@ export class Service {
           return this.balance(intent, ctx);
         case "history":
           return this.history(intent.limit ?? 10, intent.groupName, ctx);
+        case "changes":
+          return this.changes(intent.limit, intent.groupName, ctx);
         case "undo":
           return this.undo(intent.groupName, ctx);
         case "delete_entry":
@@ -493,6 +496,21 @@ export class Service {
     };
   }
 
+  private changes(limit: number | undefined, groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const n = limit !== undefined && Number.isFinite(limit) ? Math.min(Math.max(1, Math.floor(limit)), 50) : 10;
+    const since = this.ledger.firstActivityAt();
+    const rows = this.ledger.activityFor(group.jid, n);
+    if (rows.length === 0)
+      return { reply: since ? `No changes recorded yet — history started ${fmtDay(since)}.` : "No changes recorded yet." };
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    return {
+      reply:
+        `*Changes — ${group.name}*\n${rows.map((r) => describeActivityWithMeta(r, nameOf)).join("\n")}` +
+        (since ? `\n_History is recorded from ${fmtDay(since)}._` : ""),
+    };
+  }
+
   private history(limit: number, groupName: string | undefined, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(groupName, ctx);
     const fmtDate = (ts: number) =>
@@ -750,6 +768,7 @@ ${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normall
 • "Ravi paid 800 for cabs, everyone except Anu"
 • "I paid Ravi 500" _(records a settlement)_
 • "balance" · "history" · "undo" · "total"
+• "changes" — who changed what, and when
 • "dashboard" — live web ledger link
 • "call me <name>" to set your name
 

@@ -189,6 +189,12 @@ export const AGENT_TOOLS: ToolDef[] = [
     schema: { type: "object", properties: { limit: { type: "number" }, groupName } },
   },
   {
+    name: "get_changes",
+    description:
+      "Who changed what in the ledger: recent adds, edits (with old → new values), deletes, undos and settlements — who did it, when, and whether from a DM. Use for 'who deleted…', 'what changed', 'audit'.",
+    schema: { type: "object", properties: { limit: { type: "number" }, groupName } },
+  },
+  {
     name: "get_roster",
     description: "Who is in this group: display names, phone numbers, and learned nicknames.",
     schema: { type: "object", properties: {} },
@@ -461,6 +467,8 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
       return { type: "web_ledger", rotate: a.rotate === true, groupName: gn };
     case "get_balances":
       return { type: "balance", groupName: gn };
+    case "get_changes":
+      return { type: "changes", limit: a.limit ? Number(a.limit) : undefined, groupName: gn };
     case "get_history":
       return { type: "history", limit: a.limit ? Number(a.limit) : undefined, groupName: gn };
     case "get_stats":

@@ -8,7 +8,7 @@ import type { Intent } from "./core/intents.js";
  *                                        participants are exactly the names given (include "me" to join)
  *   /add 500 lunch me Ravi Anu
  *   /paid Ravi 300                     → settlement: sender paid Ravi 300
- *   /balance   /history [n]   /undo   /stats   /remind
+ *   /balance   /history [n]   /changes [n]   /undo   /stats   /remind
  *   /iam Sneh                          → set alias
  *   /groups    /overall                (DM)
  *   /help
@@ -52,6 +52,13 @@ export function parseCommand(text: string): Intent | null {
     case "log": {
       const n = parseInt(arg, 10);
       return { type: "history", limit: Number.isFinite(n) ? n : undefined };
+    }
+    case "changes":
+    case "audit": {
+      const n = parseInt(arg, 10);
+      return Number.isFinite(n)
+        ? { type: "changes", limit: n }
+        : { type: "changes", groupName: arg || undefined };
     }
     case "undo":
       return { type: "undo" };

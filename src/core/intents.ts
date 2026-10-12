@@ -10,6 +10,7 @@ export type Intent =
   | SettleAllIntent
   | BalanceIntent
   | HistoryIntent
+  | ChangesIntent
   | UndoIntent
   | DeleteEntryIntent
   | EditEntryIntent
@@ -80,6 +81,13 @@ export interface HistoryIntent {
   type: "history";
   limit?: number;
   groupName?: string;
+}
+
+/** Who changed what: the group's activity log, newest first. */
+export interface ChangesIntent {
+  type: "changes";
+  groupName?: string;
+  limit?: number;
 }
 
 export interface UndoIntent {

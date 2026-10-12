@@ -406,6 +406,8 @@ export class MessageHandler {
         hisaab: { type: "balance" },
         history: { type: "history" },
         expenses: { type: "history" },
+        changes: { type: "changes" },
+        audit: { type: "changes" },
         help: { type: "help" },
         total: { type: "stats" },
         stats: { type: "stats" },
