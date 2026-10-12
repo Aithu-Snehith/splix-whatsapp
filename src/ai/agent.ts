@@ -115,7 +115,11 @@ export async function runAgent(
           results.push({ id: call.id, content: "arguments were not valid JSON — retry with valid JSON", isError: true });
           continue;
         }
-        const dedupeKey = `${call.name}:${JSON.stringify(call.input)}`;
+        // `confirm` only asks for a draft — it isn't part of what gets written.
+        // Keyed with it, a drafted add re-called without the flag would record
+        // straight away, and the pending draft would double it on "yes".
+        const { confirm: _confirm, ...keyInput } = (call.input ?? {}) as Record<string, unknown>;
+        const dedupeKey = `${call.name}:${JSON.stringify(keyInput)}`;
         const seen = executed.get(dedupeKey);
         if (seen) {
           results.push(

@@ -898,4 +898,25 @@ for (const via of ["image", "confirm"] as const) {
     assert.ok((tools.find((t) => t.name === n)!.schema as { properties: Record<string, unknown> }).properties.confirm);
 }
 
+// ---- a drafted call repeated WITHOUT confirm must not record (it'd double on "yes") ----
+{
+  const base = { amount: 430, description: "dup-noconfirm", payer: "me", participants: "all", splitMode: "equal" };
+  const before = ledger.history(G, 1000).length;
+  const mock = new MockAdapter([
+    calls([{ id: "n1", name: "add_expense", input: { ...base, confirm: true } }]),
+    calls([{ id: "n2", name: "add_expense", input: base }]),
+    (call) => {
+      second = toolTurns(call).at(-1)!.results[0];
+      return end();
+    },
+  ]);
+  let second: { content: string; isError?: boolean } | undefined;
+  const res = await runAgent("430 for dup-noconfirm split all", promptCtx, execCtx, deps(mock));
+  assert.equal(second?.isError, true);
+  assert.equal(second?.content, "already drafted this exact call — it's waiting for the user's yes. Don't call it again.");
+  assert.equal(res?.drafts?.length, 1, "drafts 1");
+  assert.equal(ledger.history(G, 1000).length, before, "recorded 0");
+  assert.ok(!ledger.history(G, 1000).some((e) => e.description === "dup-noconfirm"));
+}
+
 console.log("✅ all agent tests passed");

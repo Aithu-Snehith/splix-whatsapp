@@ -25,12 +25,15 @@ const SAFE_NAME = /^[0-9a-f]{32}\.(jpg|png|webp)$/;
 export class AttachmentStore {
   constructor(private dir: string) {}
 
-  /** Write bytes under a fresh random name (temp file, then rename). */
+  /**
+   * Write bytes under a fresh random name (temp file, then rename). Owner-only
+   * permissions: a bill or payment screenshot can show card / UPI details.
+   */
   save(bytes: Buffer, ext: string): string {
-    mkdirSync(this.dir, { recursive: true });
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const name = `${randomBytes(16).toString("hex")}.${ext}`;
     const tmp = join(this.dir, `.${name}.tmp`);
-    writeFileSync(tmp, bytes);
+    writeFileSync(tmp, bytes, { mode: 0o600 });
     renameSync(tmp, join(this.dir, name));
     return name;
   }

@@ -96,6 +96,16 @@ assert.doesNotMatch(describeActivityWithMeta(row({ via: "group", after: hotel(10
   // a deleted entry can't be "fixed" by replying to its note
   assert.equal(groupNotes([row({ action: "delete", before: hotel(100) })], nameOf, "Ravi")[0].anchor, undefined);
   assert.equal(groupNotes([row({ action: "undo", before: hotel(100) })], nameOf, "Ravi")[0].anchor, undefined);
+
+  // a single attach anchors to the attachment, so "wrong" on it removes only that
+  assert.deepEqual(
+    groupNotes([row({ action: "attach", after: { attachmentId: 77, type: "photo" } })], nameOf, "Ravi")[0].anchor,
+    { kind: "attachment", txId: 77 }
+  );
+  assert.equal(
+    groupNotes([row({ action: "detach", before: { attachmentId: 77, type: "photo" } })], nameOf, "Ravi")[0].anchor,
+    undefined
+  );
 }
 
 {

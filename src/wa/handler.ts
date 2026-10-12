@@ -270,7 +270,7 @@ export class MessageHandler {
       ownHit?.kind === "attachment"
         ? (() => {
             const a = this.ledger.getAttachment(ownHit.txId);
-            return a ? { id: a.id, entry: { kind: a.kind, id: a.txId } as TxRef } : undefined;
+            return a ? { id: a.id, type: a.type, entry: { kind: a.kind, id: a.txId } as TxRef } : undefined;
           })()
         : undefined;
     const replyRef: TxRef | undefined =
@@ -319,6 +319,13 @@ export class MessageHandler {
     }
     // A note replying to a 📎/🗒️ message is about that message's entry.
     if (attachmentRef && parseNote(cleanText)) execCtx.replyRef = attachmentRef.entry;
+    // Anything else replying to a 📎/🗒️ message ("incorrect", "mistake", a
+    // question) never reaches the AI: it would see the entry the message names,
+    // and a delete there is exactly what this path exists to prevent.
+    else if (attachmentRef) {
+      await this.send(chatJid, `Reply *wrong* to remove this ${attachmentRef.type}, or *note: …* to add a note.`, msg);
+      return;
+    }
     // A captionless photo that attaches to nothing is dropped, as before.
     if (!text) return;
     const pending = this.pendingClarify.get(pkey);
@@ -415,6 +422,9 @@ export class MessageHandler {
       if (!isGroup || wasAddressed) {
         this.pendingConfirm.delete(pkey);
         revising = confirmPending;
+        // The correction usually quotes nothing: keep the entry the draft
+        // replied to, so a redrafted edit still knows which entry it's about.
+        execCtx.replyRef ??= revising.replyRef;
       }
     }
 
@@ -440,6 +450,13 @@ export class MessageHandler {
         await this.react(msg, "👀");
       }
     });
+    // A revision that produced no new draft and no question (an unrelated
+    // question, an LLM failure, no AI) leaves the original draft waiting —
+    // with its original time, so it still expires 10 minutes after drafting.
+    if (revising) {
+      const a = "agent" in parsed ? parsed.agent : undefined;
+      if (!a?.drafts?.length && !a?.clarify && !this.pendingConfirm.has(pkey)) this.pendingConfirm.set(pkey, revising);
+    }
     if (process.env.SPLIX_DEBUG) {
       const roster = isGroup ? this.ledger.members(chatJid).map((m) => m.name) : [];
       console.log(
@@ -566,7 +583,22 @@ export class MessageHandler {
   /** "yes": record every pending draft exactly as shown, one confirmation each. */
   private async recordDrafts(p: PendingDraft, execCtx: ExecContext, chatJid: string, pkey: string, msg: WAMessage) {
     const ctx = { ...execCtx, replyRef: p.replyRef };
-    for (const d of p.drafts) {
+    // "yes" agrees to the drafts as shown. Re-run every dry run first, against
+    // the state they were all drafted on (before any of them writes): a roster
+    // or nickname change since must not change what gets recorded invisibly.
+    const fresh = p.drafts.map((d) => {
+      const reason = needsDraft(d.intent, { userText: "", hasImage: false, force: true }) ?? "force";
+      const r = this.service.draft(d.intent, ctx, reason);
+      return "draft" in r ? r.draft : d; // a clarify / error is handled below, as before
+    });
+    for (const [i, d] of p.drafts.entries()) {
+      if (fresh[i].text !== d.text) {
+        // Would record something other than what was shown: show it again instead.
+        const drafts = fresh.slice(i);
+        this.pendingConfirm.set(pkey, { ...p, drafts, at: Date.now() });
+        await this.send(chatJid, `Things changed since that draft — check again:\n${draftMessage(drafts)}`, msg);
+        return;
+      }
       const result = await this.service.execute(d.intent, ctx);
       if (result.clarify) {
         // The people changed since the draft was shown: the answer re-drafts it
@@ -575,7 +607,7 @@ export class MessageHandler {
           intent: d.intent, ref: result.clarify.ref, candidates: result.clarify.candidates, at: Date.now(), replyRef: p.replyRef,
           draft: { reason: "force", image: p.image },
         });
-        const rest = p.drafts.slice(p.drafts.indexOf(d) + 1);
+        const rest = fresh.slice(i + 1); // as they'd record now, so the re-shown list is accurate
         if (rest.length) this.pendingConfirm.set(pkey, { ...p, drafts: rest, at: Date.now() });
       }
       const photoNote = result.txRef ? this.keepPhoto(p.image, [result.txRef], ctx) : undefined;
@@ -652,7 +684,7 @@ export class MessageHandler {
       // 3. LLM parsing, gated by a cheap relevance filter in groups
       if (ctx.isGroup && !looksRelevant(stripped, ctx.wasAddressed)) return { intent: null };
     }
-    // Without the agent a revision can't be applied; the draft is already dropped.
+    // Without the agent a revision can't be applied; the caller restores the draft.
     if (ctx.revising && !(config.agentEnabled && this.adapter && aiAvailable())) return { intent: null };
     if (!aiAvailable()) {
       // No API key: only react when clearly addressed

@@ -100,8 +100,12 @@ export function describeActivityWithMeta(row: ActivityRow, nameOf: NameOf): stri
 export interface GroupNote {
   groupJid: string;
   text: string;
-  /** Set when the note covers one entry that still exists, so replying "wrong" to it targets that entry. */
-  anchor?: { kind: "expense" | "settlement"; txId: number };
+  /**
+   * Set when the note covers one entry that still exists, so replying "wrong"
+   * to it targets that entry — or one added photo/note, so "wrong" removes
+   * only that attachment (txId is then the attachment's id).
+   */
+  anchor?: { kind: "expense" | "settlement" | "attachment"; txId: number };
 }
 
 /** One note per affected group for the changes a sender made from a DM. */
@@ -111,10 +115,15 @@ export function groupNotes(rows: ActivityRow[], nameOf: NameOf, actorName: strin
   return [...byGroup].map(([groupJid, rs]) => {
     const only = rs.length === 1 ? rs[0] : undefined;
     const live = only && ["add", "settle", "edit"].includes(only.action) && only.kind && only.txId !== undefined;
+    const attached = only && only.action === "attach" && isAttachment(only.after) ? only.after : undefined;
     return {
       groupJid,
       text: `📝 *${actorName}* (via DM):\n${rs.map((r) => describeActivity(r, nameOf)).join("\n")}`,
-      anchor: live ? { kind: only!.kind!, txId: only!.txId! } : undefined,
+      anchor: attached
+        ? { kind: "attachment" as const, txId: attached.attachmentId }
+        : live
+        ? { kind: only!.kind!, txId: only!.txId! }
+        : undefined,
     };
   });
 }

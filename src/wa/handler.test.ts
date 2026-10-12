@@ -299,7 +299,25 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   } as WAMessage);
   const out = sock.sent.slice(n);
   assert.equal(out.find((s) => s.jid === ANU)?.text, `📎 Photo added to *e${cab}*.\n📌 Goa Trip`);
-  assert.match(out.find((s) => s.jid === G)?.text ?? "", new RegExp(`📎 added a photo to e${cab}`));
+  const groupNote = out.find((s) => s.jid === G)!;
+  assert.match(groupNote.text, new RegExp(`📎 added a photo to e${cab}`));
+
+  // "wrong" replying to that group note removes only the photo — never the expense.
+  assert.equal(ledger.photoCount(G, "expense", cab), 1);
+  const scriptLen = llm.script.length;
+  await handler.onMessage({
+    key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
+    message: {
+      extendedTextMessage: {
+        text: "wrong",
+        contextInfo: { stanzaId: groupNote.id, participant: BOT, quotedMessage: { conversation: groupNote.text } },
+      },
+    },
+  } as WAMessage);
+  assert.equal(lastTo(G), `🗑️ Removed the photo from *e${cab}*.`);
+  assert.equal(ledger.photoCount(G, "expense", cab), 0);
+  assert.ok(ledger.getEntry("expense", cab, G), "the expense must survive a 'wrong' on the DM-mirror note");
+  assert.equal(llm.script.length, scriptLen);
 }
 
 // ---- Removal words anywhere in a reply to a 📎 message remove only the photo ----
@@ -321,26 +339,39 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   }
   assert.equal(llm.script.length, 0);
 
-  // Any other reply to a 📎 message reaches the agent WITHOUT the 📎 text (it names the entry).
+  // Any other reply to a 📎 message (not a removal word, note or photo) gets a fixed
+  // hint and NEVER reaches the AI — the entry it names must not be at risk.
   const n = sock.sent.length;
   await handler.onMessage(photo(G, RAVI, undefined, { stanzaId: `conf-snacks-${e.id}`, participant: BOT }));
   const added = sock.sent.slice(n).find((s) => s.jid === G)!;
   llm.seen = [];
-  llm.script = [llmEnd("It was for snacks.")];
-  await handler.onMessage({
-    key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
-    message: {
-      extendedTextMessage: {
-        text: "what was this for?",
-        contextInfo: { stanzaId: added.id, participant: BOT, quotedMessage: { conversation: added.text } },
+  const sentinel = llmEnd("SHOULD NOT BE USED");
+  llm.script = [sentinel];
+  for (const words of ["incorrect", "mistake", "what was this for?"]) {
+    await handler.onMessage({
+      key: { remoteJid: G, participant: RAVI, fromMe: false, id: `in-${++seq}` },
+      message: {
+        extendedTextMessage: {
+          text: words,
+          contextInfo: { stanzaId: added.id, participant: BOT, quotedMessage: { conversation: added.text } },
+        },
       },
-    },
-  } as WAMessage);
-  assert.equal(llm.seen.length, 1, "the question should reach the agent");
-  // (Earlier 📎 lines may appear in the recent-chat history block; the quoted-reply framing must not.)
-  assert.doesNotMatch(llm.seen[0], /REPLYING to this earlier message|refers to ledger entry/);
-  assert.equal(ledger.photoCount(G, "expense", e.id), 1);
-  assert.ok(ledger.getEntry("expense", e.id, G));
+    } as WAMessage);
+    assert.equal(lastTo(G), "Reply *wrong* to remove this photo, or *note: …* to add a note.", words);
+    assert.equal(ledger.photoCount(G, "expense", e.id), 1, words);
+    assert.ok(ledger.getEntry("expense", e.id, G), words);
+  }
+  assert.equal(llm.seen.length, 0, "the AI is never asked");
+  assert.deepEqual(llm.script, [sentinel], "mock script not consumed");
+  llm.script = [];
+
+  // ... and on a 🗒️ message the hint names the note.
+  ledger.rememberMessageRef(`conf-snacks2-${e.id}`, G, "expense", e.id);
+  await handler.onMessage(group(G, ANU, "note: shared bag", { stanzaId: `conf-snacks2-${e.id}`, participant: BOT }));
+  const noteMsg = [...sock.sent].reverse().find((s) => s.jid === G && s.text.startsWith("🗒️"))!;
+  await handler.onMessage(group(G, ANU, "mistake", { stanzaId: noteMsg.id, participant: BOT }));
+  assert.equal(lastTo(G), "Reply *wrong* to remove this note, or *note: …* to add a note.");
+  assert.ok(ledger.attachmentsFor(G, "expense", e.id).some((a) => a.type === "note" && !a.removed));
 }
 
 // ---- A photo is kept on what the agent recorded ----
@@ -360,6 +391,8 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   await handler.onMessage(photo(G, SNEH, "Splix split this"));
   assert.match(lastTo(G), /📝 Check this before I record it:\n\*lunch bill\* ₹450/);
   assert.equal(ledger.history(G, 1000).length, expensesBefore, "a photo expense must not record without yes");
+  await handler.onMessage(group(G, SNEH, "no")); // a later addressed message would otherwise revise it
+  assert.equal(lastTo(G), "👍 Dropped — nothing recorded.");
 
   // (a) An addressed, captioned payment screenshot: the settlement is recorded and the photo kept on it.
   llm.script = [settleTool(450, "lunch upi"), llmEnd()];
@@ -586,6 +619,98 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   assert.equal(ledger.getExpense(pizza)?.amountCents, 54000);
   assert.equal(ledger.photoCount(G, "expense", pizza), 1, "the revised draft keeps the original photo");
   assert.equal(llm.script.length, 0);
+}
+
+// ---- Revisions keep the draft unless they produce a new one; keep the reply anchor ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+  const count = () => ledger.history(G, 1000).length;
+  const add = (id: string, amount: number, description: string) =>
+    ({ id, name: "add_expense", input: { amount, description, payer: "me", participants: "all", splitMode: "equal", confirm: true } });
+  const confirmations = (from: number) => sock.sent.slice(from).filter((s) => s.jid === G && s.text.startsWith("✅"));
+
+  // (a) An addressed unrelated question while a draft waits: answered, draft still pending.
+  let n0 = count();
+  llm.script = [llmCalls([add("q1", 640, "museum")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix museum 640 roughly"));
+  assert.match(lastTo(G), /\*museum\* ₹640/);
+  llm.script = [llmEnd("It's sunny today.")];
+  await handler.onMessage(group(G, SNEH, "Splix how's the weather?"));
+  assert.match(lastTo(G), /sunny/);
+  assert.equal(count(), n0);
+  let n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1, "the draft survives an unrelated question");
+  assert.match(confirmations(n)[0]?.text ?? "", /\*museum\* — ₹640/);
+
+  // (b) The LLM fails during a revision (runAgent → null): the draft is still pending.
+  n0 = count();
+  llm.script = [llmCalls([add("q2", 710, "aquarium")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix aquarium 710 roughly"));
+  assert.match(lastTo(G), /\*aquarium\* ₹710/);
+  llm.script = []; // exhausted → the adapter throws → null
+  await handler.onMessage(group(G, SNEH, "Splix hmm let me think"));
+  assert.match(lastTo(G), /Not sure what you meant/);
+  n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1, "the draft survives a failed revision");
+  assert.match(confirmations(n)[0]?.text ?? "", /\*aquarium\* — ₹710/);
+
+  // ... but it still expires 10 minutes after it was first drafted.
+  n0 = count();
+  const realNow = Date.now;
+  llm.script = [llmCalls([add("q3", 720, "zoo")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix zoo 720 roughly"));
+  Date.now = () => realNow() + 6 * 60 * 1000;
+  try {
+    llm.script = [llmEnd("No idea.")];
+    await handler.onMessage(group(G, SNEH, "Splix what time is it?"));
+    Date.now = () => realNow() + 11 * 60 * 1000;
+    await handler.onMessage(group(G, SNEH, "yes"));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(count(), n0, "a restored draft keeps its original expiry");
+
+  // (c) An edit drafted by replying to its confirmation, then revised without a reply:
+  // the revision acts on the same entry.
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000,
+    description: "ferry", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, BY);
+  ledger.rememberMessageRef(`conf-ferry-${e.id}`, G, "expense", e.id);
+  llm.script = [llmCalls([{ id: "e1", name: "edit_entry", input: { newAmount: 700, confirm: true } }]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix make it 700 roughly", { stanzaId: `conf-ferry-${e.id}`, participant: BOT }));
+  assert.match(lastTo(G), new RegExp(`📝 Check this before I record it:\\n✏️ \\*e${e.id}\\*`));
+  llm.script = [llmCalls([{ id: "e2", name: "edit_entry", input: { newAmount: 650 } }]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix no wait, 650"));
+  assert.match(lastTo(G), new RegExp(`📝 Check this before I record it:\\n✏️ \\*e${e.id}\\*[^\\n]*₹650`));
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(ledger.getExpense(e.id)?.amountCents, 65000);
+  assert.equal(llm.script.length, 0);
+}
+
+// ---- "yes" re-checks each draft: a roster change shows the new draft instead of recording ----
+{
+  const count = () => ledger.history(G, 1000).length;
+  const n0 = count();
+  await handler.onMessage(group(G, SNEH, "Splix /add 270000 houseboat"));
+  assert.match(lastTo(G), /Split: Snehith ₹90,000 · Ravi ₹90,000 · Anu ₹90,000|Split equally: Snehith, Ravi, Anu/);
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: KIRAN }, { id: BOT }] });
+  ledger.syncMembers(G, [SNEH, RAVI, ANU, KIRAN]);
+  try {
+    await handler.onMessage(group(G, SNEH, "yes"));
+    assert.equal(count(), n0, "nothing recorded when the draft changed");
+    assert.match(lastTo(G), /^Things changed since that draft — check again:\n📝 Check this before I record it:\n⚠️ ₹2,70,000 is unusually large\.\n\*houseboat\* ₹2,70,000[\s\S]*Kiran/);
+    const n = sock.sent.length;
+    await handler.onMessage(group(G, SNEH, "yes"));
+    assert.equal(count(), n0 + 1, "the second yes records");
+    const conf = sock.sent.slice(n).find((s) => s.jid === G && s.text.startsWith("✅"))!;
+    assert.match(conf.text, /\*houseboat\* — ₹2,70,000[\s\S]*Kiran/);
+  } finally {
+    sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+    ledger.syncMembers(G, [SNEH, RAVI, ANU]);
+  }
 }
 
 console.log("handler tests passed");

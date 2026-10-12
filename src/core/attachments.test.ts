@@ -1,6 +1,6 @@
 /** Attachment store + Service note/photo paths. Run: npm test */
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, existsSync } from "node:fs";
+import { mkdtempSync, readdirSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "./db.js";
@@ -106,5 +106,13 @@ assert.equal((await service.execute({ type: "remove_attachment", id: noteId }, i
 // another group's chat can't remove it
 const otherNote = ledger.attachmentsFor(G, "expense", eid).find((a) => a.type === "note")!.id;
 assert.equal((await service.execute({ type: "remove_attachment", id: otherNote }, { ...inG, chatJid: H })).error, true);
+
+// files are private: photos can show card / UPI details
+{
+  const priv = new AttachmentStore(join(dir, "private-files"));
+  const name = priv.save(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), "jpg");
+  assert.equal(statSync(join(dir, "private-files", name)).mode & 0o777, 0o600);
+  assert.equal(statSync(join(dir, "private-files")).mode & 0o777, 0o700);
+}
 
 console.log("attachments tests passed");

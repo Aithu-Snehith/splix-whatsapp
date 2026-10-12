@@ -594,10 +594,6 @@ export class Service {
   }
 
   /**
-   * Resolve which entry the user means: an explicit ref ("e5", "s3", "#5",
-   * bare id) > the confirmation they replied to > a description match.
-   */
-  /**
    * The group an entry-addressed action acts on. In a DM, an explicit ref
    * like "e42" picks its own group when the sender is a member — so "note
    * e42: …" works without naming the group.
@@ -677,6 +673,10 @@ export class Service {
     }
   }
 
+  /**
+   * Resolve which entry the user means: an explicit ref ("e5", "s3", "#5",
+   * bare id) > the confirmation they replied to > a description match.
+   */
   private resolveEntry(
     ref: string | undefined,
     groupJid: string,
