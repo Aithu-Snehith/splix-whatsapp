@@ -156,12 +156,15 @@ Everything that matters is `/opt/splix/data/`.
 > copying `splix.db` while the service is writing can capture a torn snapshot.
 > Use SQLite's backup API, which is safe against a live writer.
 
+Entry photos live in `data/attachments/` (or `SPLIX_ATTACH_DIR`); back them up with the DB.
+
 ### Taking a backup
 
 ```bash
 TS=$(date +%Y%m%d-%H%M%S); mkdir -p /root/backups
 sqlite3 /opt/splix/data/splix.db ".backup '/root/backups/splix-$TS.db'"   # consistent
 tar czf /root/backups/splix-auth-$TS.tgz -C /opt/splix/data auth          # session files
+tar czf /root/backups/splix-attachments-$TS.tgz -C /opt/splix/data attachments 2>/dev/null || true   # entry photos
 git -C /opt/splix rev-parse HEAD > /root/backups/splix-commit-$TS.txt     # code to match
 ```
 

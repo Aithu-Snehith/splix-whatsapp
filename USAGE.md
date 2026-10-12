@@ -71,6 +71,16 @@ for the group: balances, settle plan, full activity. Anyone with the link can
 view it; say `new link` to invalidate a leaked link. All edits still happen in chat.
 The page also has a **Changes** section showing who changed what (edits, deletes, DM changes).
 
+## Photos and notes on an entry
+
+- Reply to any ✅ / 🤝 confirmation with a **photo** (a bill, a UPI screenshot) — it's kept on that entry. A caption becomes the photo's note.
+- Reply with **`note: paid with Anu's card`**, or say **`note e42: split excludes drinks`** anywhere.
+- A bill photo you log an expense from is kept automatically.
+- Reply **wrong** to the bot's 📎 / 🗒️ message to remove that photo or note. The expense stays.
+- Works from a DM too (the group gets a 📝 note).
+- Images only (JPEG/PNG/WebP), up to 5 MB, 10 photos per entry.
+- On the web ledger, tap any entry to see its split, payers, notes, photos and history.
+
 ## Other things it understands
 
 `history` · `undo` (removes the last expense) · `changes` / `audit` · `total` / `stats` · `help`

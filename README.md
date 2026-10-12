@@ -21,6 +21,7 @@ In a **group** — mention the bot, then talk normally:
 - `balance` · `history` · `undo` · `changes` · `total` · `dashboard` · `remind` · `help`
 - Corrections in place: `make that 1840`, `it was Ravi who paid`, `delete that`
 - Structured commands always work: `/add 500 lunch`, `/paid Ravi 300`, `/balance`
+- **Entry details** — tap any entry on the web ledger for the full split, notes, photos and its change history.
 
 In a **DM** to the bot:
 
