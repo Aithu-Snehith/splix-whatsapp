@@ -98,9 +98,19 @@ assert.equal((await fetch(`${base}/`)).status, 404);
   const file = store.save(JPEG, "jpg");
   const photo = ledger.addAttachment({ groupJid: G, kind: "expense", txId: e.id, type: "photo", file, mime: "image/jpeg" }, BY);
 
-  // Index links each activity row to its page.
+  // Index: each activity row expands in place to the same details, and links to its page.
   const index = await (await fetch(`${base}/g/${token}`)).text();
-  assert.ok(index.includes(`href="/g/${token}/e/${e.id}"`), "activity rows link to details");
+  const open = index.indexOf(`<details id="e${e.id}"`);
+  assert.ok(open >= 0, "activity row is an expandable <details>");
+  const drop = index.slice(open, index.indexOf("</details>", open));
+  assert.ok(drop.includes("<summary") && drop.includes("hotel &#60;b&#62;"), "summary row, escaped");
+  assert.ok(drop.includes("₹1,500") && drop.includes("₹900"), "dropdown: payers");
+  assert.ok(drop.includes("₹1,400") && drop.includes("₹1,000"), "dropdown: shares");
+  assert.ok(drop.includes("&#60;script&#62;x&#60;/script&#62; card"), "dropdown: note escaped");
+  assert.ok(!drop.includes("<script>"), "dropdown: nothing unescaped");
+  assert.ok(drop.includes(`/g/${token}/a/${photo.id}`) && drop.includes('loading="lazy"'), "dropdown: lazy photo");
+  assert.ok(drop.includes("➕ added"), "dropdown: history");
+  assert.ok(drop.includes(`href="/g/${token}/e/${e.id}"`), "dropdown links to the full page");
 
   const r = await fetch(`${base}/g/${token}/e/${e.id}`);
   const page = await r.text();
@@ -140,6 +150,14 @@ assert.equal((await fetch(`${base}/`)).status, 404);
   const sid = ledger.addSettlement({ groupJid: G, fromJid: RAVI, toJid: SNEH, amountCents: 50000 }, BY);
   const sp = await (await fetch(`${base}/g/${token}/s/${sid}`)).text();
   assert.ok(sp.includes("Ravi") && sp.includes("Snehith") && sp.includes("₹500"));
+
+  // Settlements expand too; the deleted expense is gone from Activity but its page stays.
+  ledger.addAttachment({ groupJid: G, kind: "settlement", txId: sid, type: "note", text: "gpay ref 123" }, BY);
+  const idx2 = await (await fetch(`${base}/g/${token}`)).text();
+  const so = idx2.indexOf(`<details id="s${sid}"`);
+  assert.ok(so >= 0, "settlement row is expandable");
+  assert.ok(idx2.slice(so, idx2.indexOf("</details>", so)).includes("gpay ref 123"), "settlement dropdown: note");
+  assert.ok(!idx2.includes(`<details id="e${e.id}"`), "deleted entry not in Activity");
 }
 
 console.log("✅ all web tests passed");
