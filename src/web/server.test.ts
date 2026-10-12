@@ -104,6 +104,7 @@ assert.equal((await fetch(`${base}/`)).status, 404);
   assert.ok(open >= 0, "activity row is an expandable <details>");
   const drop = index.slice(open, index.indexOf("</details>", open));
   assert.ok(drop.includes("<summary") && drop.includes("hotel &#60;b&#62;"), "summary row, escaped");
+  assert.ok(drop.includes(`class="chev"`), "summary carries the expand chevron");
   assert.ok(drop.includes("₹1,500") && drop.includes("₹900"), "dropdown: payers");
   assert.ok(drop.includes("₹1,400") && drop.includes("₹1,000"), "dropdown: shares");
   assert.ok(drop.includes("&#60;script&#62;x&#60;/script&#62; card"), "dropdown: note escaped");
