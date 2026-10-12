@@ -116,4 +116,15 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   assert.ok(ledger.getEntry("expense", ez.id, Z), "foreign entry must survive");
 }
 
+// ---- Task 3: a DM clarify only offers people from the target group ----
+{
+  const r = await service.execute(
+    { type: "settle", amount: 300, from: "me", to: "bujji", groupName: "Flat" },
+    dmCtx(SNEH)
+  );
+  assert.ok(r.clarify, r.reply);
+  const names = r.clarify!.candidates.map((c) => c.name);
+  assert.deepEqual(names, ["Kiran"], `got ${names.join(", ")}`);
+}
+
 console.log("dm tests passed");

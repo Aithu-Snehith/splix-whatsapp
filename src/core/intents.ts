@@ -180,3 +180,8 @@ export interface NoneIntent {
   /** Optional reply if the bot was directly addressed but no action matched. */
   reply?: string;
 }
+
+/** The group an intent names explicitly, if its type carries one. */
+export function intentGroupName(intent: Intent): string | undefined {
+  return "groupName" in intent ? intent.groupName : undefined;
+}

@@ -24,6 +24,8 @@ interface PendingClarify {
   ref: string;
   candidates: Member[];
   at: number;
+  /** The entry the original message replied to — the answer usually isn't a reply. */
+  replyRef?: ExecContext["replyRef"];
 }
 
 export class MessageHandler {
@@ -202,18 +204,27 @@ export class MessageHandler {
       }
       if (answeredJid) {
         this.pendingClarify.delete(pkey);
-        // Learn the nickname from this exchange (group-scoped — nicknames live
-        // per group, so a DM clarify skips learning), then finish the request.
+        // Rerun in the original message's context: its reply anchor, not
+        // this answer's (which usually quotes nothing).
+        const rerunCtx = { ...execCtx, replyRef: pending.replyRef };
+        // Learn the nickname where the request acts: this group, or — from a
+        // DM — the group the pending request resolves to. Without it a DM
+        // rerun fails on the same name and the conversation dead-ends.
+        const target = isGroup
+          ? { jid: chatJid, name: "" }
+          : this.service.groupForIntent(pending.intent, rerunCtx);
         let learned: string | undefined;
-        if (isGroup) {
+        if (target) {
           try {
-            this.ledger.learnNickname(chatJid, pending.ref, answeredJid);
-            learned = `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}.`;
+            this.ledger.learnNickname(target.jid, pending.ref, answeredJid);
+            learned =
+              `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}` +
+              (isGroup ? "." : ` in *${target.name}*.`);
           } catch (err) {
             console.error("learnNickname failed:", err);
           }
         }
-        const result = await this.service.execute(pending.intent, execCtx);
+        const result = await this.service.execute(pending.intent, rerunCtx);
         const text = [learned, result.reply].filter(Boolean).join("\n") || `👍 Got it.`;
         const sent = await this.send(chatJid, text, msg);
         if (result.txRef && sent?.key?.id) {
@@ -296,6 +307,7 @@ export class MessageHandler {
           ref: a.clarify.ref,
           candidates: a.clarify.candidates,
           at: Date.now(),
+          replyRef: execCtx.replyRef,
         });
       }
       if (a.needsConfirm) {
@@ -338,6 +350,7 @@ export class MessageHandler {
         ref: result.clarify.ref,
         candidates: result.clarify.candidates,
         at: Date.now(),
+        replyRef: execCtx.replyRef,
       });
     }
     if (result.reply) {

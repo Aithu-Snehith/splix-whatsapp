@@ -1,6 +1,6 @@
 import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
-import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
+import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
 import { config } from "../config.js";
@@ -180,13 +180,18 @@ export class Service {
       if (err instanceof NameResolutionError) {
         // Don't dead-end — ask, so the answer can teach us the nickname.
         // In a DM there's no chat roster; offer people from the sender's groups.
+        // In a DM, offer the target group's people — someone from another
+        // group would make the learned nickname point at a non-member.
+        const scoped = ctx.isGroup ? undefined : this.groupForIntent(intent, ctx);
         const pool = ctx.isGroup
           ? this.ledger.members(ctx.chatJid)
-          : [
-              ...new Map(
-                this.ledger.groupsOf(ctx.senderJid).flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])
-              ).values(),
-            ];
+          : scoped
+            ? this.ledger.members(scoped.jid)
+            : [
+                ...new Map(
+                  this.ledger.groupsOf(ctx.senderJid).flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])
+                ).values(),
+              ];
         const candidates = err.candidates.length
           ? err.candidates
           : pool.filter((m) => m.jid !== ctx.senderJid);
@@ -205,6 +210,15 @@ export class Service {
   }
 
   /** Resolve which group a DM-issued (or group) intent targets. */
+  /** The group an intent would act on, or undefined while that's still open (DM, several groups, none named). */
+  groupForIntent(intent: Intent, ctx: ExecContext): { jid: string; name: string } | undefined {
+    try {
+      return this.targetGroup(intentGroupName(intent), ctx);
+    } catch {
+      return undefined;
+    }
+  }
+
   targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
     if (ctx.isGroup) {
       return { jid: ctx.chatJid, name: "this group" };

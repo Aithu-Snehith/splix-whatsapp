@@ -90,4 +90,30 @@ for (const participant of [BOT, undefined]) {
   assert.equal(ledger.getEntry("expense", e.id, G), undefined);
 }
 
+// ---- Task 3a: DM clarify, single-group sender → learns, then records ----
+{
+  await handler.onMessage(dm(ANU, "/paid bujji 300"));
+  assert.match(lastTo(ANU), /bujji/);
+  await handler.onMessage(dm(ANU, "Ravi"));
+  assert.match(lastTo(ANU), /Learned: "bujji" = Ravi in \*Goa Trip\*/, lastTo(ANU));
+  assert.match(lastTo(ANU), /Settled: Anu paid Ravi ₹300/, lastTo(ANU));
+  assert.ok(ledger.nicknames(G).some((n) => n.nickname === "bujji" && n.jid === RAVI));
+}
+
+// ---- Task 3b: clarify started by a reply, answered with a plain message ----
+{
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 20000 }], amountCents: 20000,
+    description: "fries", createdBy: SNEH, split: { participants: [SNEH, ANU], mode: "equal" },
+  });
+  ledger.rememberMessageRef(`confirm-${e.id}`, SNEH, "expense", e.id);
+  const before = ledger.settlementHistory(G, 100).length;
+  // SNEH is in two groups; only the replied-to entry says "Goa Trip".
+  await handler.onMessage(dm(SNEH, "/paid chinni 150", { stanzaId: `confirm-${e.id}`, participant: BOT }));
+  assert.match(lastTo(SNEH), /chinni/);
+  await handler.onMessage(dm(SNEH, "Anu")); // not a reply
+  assert.match(lastTo(SNEH), /Settled: Snehith paid Anu ₹150/, lastTo(SNEH));
+  assert.equal(ledger.settlementHistory(G, 100).length, before + 1);
+}
+
 console.log("handler tests passed");
