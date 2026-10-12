@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { Ledger } from "../core/ledger.js";
 import { fmtMoney } from "../core/service.js";
+import { describeActivityWithMeta, fmtDay } from "../core/activity.js";
 import { config } from "../config.js";
 
 /**
@@ -39,6 +40,9 @@ export function startWebServer(ledger: Ledger): void {
 
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** Escape first, then turn WhatsApp *bold* into <b> — never the other way round. */
+const waToHtml = (s: string) => esc(s).replace(/\*([^*\n]+)\*/g, "<b>$1</b>");
 
 function renderPage(ledger: Ledger, group: { jid: string; name: string }): string {
   const name = (jid: string) => esc(ledger.displayName(jid));
@@ -86,6 +90,15 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
           .map((a) => `<div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div>`)
           .join("");
 
+  const changes = ledger.activityFor(group.jid, 50);
+  const since = ledger.firstActivityAt();
+  const changeRows =
+    (changes.length === 0
+      ? `<p class="empty">No changes recorded yet</p>`
+      : changes
+          .map((r) => `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`)
+          .join("")) + (since ? `<p class="empty">Recorded since ${fmtDay(since)}.</p>` : "");
+
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -132,6 +145,7 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
 <section><h2>Balances</h2>${balanceRows}</section>
 ${plan.length ? `<section><h2>Simplest way to settle</h2>${planRows}</section>` : ""}
 <section><h2>Activity</h2>${activityRows}</section>
+<section><h2>Changes</h2>${changeRows}</section>
 <footer>Add or fix entries in the WhatsApp group · refs (e5/s3) work in chat</footer>
 </div></body></html>`;
 }
