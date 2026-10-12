@@ -8,7 +8,7 @@ import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
 import { makeAdapter } from "../ai/provider.js";
 import type { Intent } from "../core/intents.js";
-import { needsDraft, draftMessage, type Draft } from "../core/draft.js";
+import { needsDraft, draftMessage, type Draft, type DraftReason } from "../core/draft.js";
 import { resolvePerson, type Member } from "../core/names.js";
 import { canonicalJid, isGroupJid, bareId } from "./jids.js";
 import { config } from "../config.js";
@@ -36,7 +36,16 @@ interface PendingClarify {
   at: number;
   /** The entry the original message replied to — the answer usually isn't a reply. */
   replyRef?: ExecContext["replyRef"];
+  /** The write was held for a draft: the answer shows the draft, it never records. */
+  draft?: { reason: DraftReason; image?: ImageInput };
 }
+
+/**
+ * "yes" in a group without addressing the bot: only words that can't be
+ * chatter. Looser ones (ok, sure, ha…) confirm only when addressed or in a DM.
+ */
+const YES_STRICT_RE = /^(yes|yeah|yep|yup|haan|confirm)[.! ]*$/;
+const YES_LOOSE_RE = /^(ok|okay|ha|y|sure|go ahead|do it)[.! ]*$/;
 
 /** Writes shown as a draft, held until the sender says yes / no / what to change. */
 interface PendingDraft {
@@ -343,7 +352,34 @@ export class MessageHandler {
             console.error("learnNickname failed:", err);
           }
         }
-        const result = await this.service.execute(pending.intent, rerunCtx);
+        let result: ExecResult;
+        if (pending.draft) {
+          // The clarify came first; the draft follows — still nothing written until "yes".
+          // Recompute so a large amount keeps its warning line.
+          const reason = needsDraft(pending.intent, { userText: "", hasImage: false, force: true }) ?? pending.draft.reason;
+          const d = this.service.draft(pending.intent, rerunCtx, reason);
+          if ("draft" in d) {
+            // Drafts from the same turn (or left after a "yes" stopped here) wait alongside it.
+            const prior = this.pendingConfirm.get(pkey);
+            const keep = prior && Date.now() - prior.at <= CONFIRM_TTL_MS ? prior : undefined;
+            const drafts = [...(keep?.drafts ?? []), d.draft];
+            this.pendingConfirm.set(pkey, {
+              drafts, at: Date.now(), replyRef: keep?.replyRef ?? pending.replyRef, image: keep?.image ?? pending.draft.image,
+            });
+            await this.send(chatJid, [learned, draftMessage(drafts)].filter(Boolean).join("\n"), msg);
+            return;
+          }
+          result = d.result;
+        } else {
+          result = await this.service.execute(pending.intent, rerunCtx);
+        }
+        // Another unknown name: ask again, keeping the draft gate.
+        if (result.clarify) {
+          this.pendingClarify.set(pkey, {
+            intent: pending.intent, ref: result.clarify.ref, candidates: result.clarify.candidates,
+            at: Date.now(), replyRef: pending.replyRef, draft: pending.draft,
+          });
+        }
         const text = [learned, result.reply].filter(Boolean).join("\n") || `👍 Got it.`;
         const sent = await this.send(chatJid, text, msg);
         if (result.txRef && sent?.key?.id) {
@@ -358,8 +394,12 @@ export class MessageHandler {
     const confirmPending = this.pendingConfirm.get(pkey);
     if (confirmPending && Date.now() - confirmPending.at > CONFIRM_TTL_MS) this.pendingConfirm.delete(pkey);
     else if (confirmPending) {
-      const answer = cleanText.trim().toLowerCase();
-      if (/^(yes|yeah|yep|yup|y|ok|okay|haan|ha|confirm|sure|go ahead|do it)[.! ]*$/.test(answer)) {
+      const answer = cleanText
+        .trim()
+        .replace(new RegExp(`^@?${config.botName}\\b[,:]?\\s*`, "i"), "")
+        .trim()
+        .toLowerCase();
+      if (YES_STRICT_RE.test(answer) || (wasAddressed && YES_LOOSE_RE.test(answer))) {
         this.pendingConfirm.delete(pkey);
         await this.recordDrafts(confirmPending, execCtx, chatJid, pkey, msg);
         return;
@@ -369,8 +409,9 @@ export class MessageHandler {
         await this.send(chatJid, "👍 Dropped — nothing recorded.", msg);
         return;
       }
-      // Group chatter not meant for the bot leaves the draft alone; anything
-      // addressed is a correction — the agent redrafts it below.
+      // Group chatter not meant for the bot (an unaddressed "ok" included)
+      // leaves the draft alone; anything addressed is a correction — the
+      // agent redrafts it below.
       if (!isGroup || wasAddressed) {
         this.pendingConfirm.delete(pkey);
         revising = confirmPending;
@@ -419,6 +460,8 @@ export class MessageHandler {
         return;
       }
       if (reacted) await this.react(msg, a.clarify || a.drafts?.length ? "🤔" : "✅");
+      // A photo held for "yes": this message's own, or the revised draft's.
+      const draftImage = (ownImage ? image : undefined) ?? revising?.image;
       if (a.clarify) {
         this.pendingClarify.set(pkey, {
           intent: a.clarify.intent,
@@ -426,14 +469,14 @@ export class MessageHandler {
           candidates: a.clarify.candidates,
           at: Date.now(),
           replyRef: execCtx.replyRef,
+          draft: a.clarify.draftReason ? { reason: a.clarify.draftReason, image: draftImage } : undefined,
         });
       }
       // Held until "yes". Only this message's own photo is kept — or, for a
       // revision, the photo the original draft came with.
       if (a.drafts?.length) {
         this.pendingConfirm.set(pkey, {
-          drafts: a.drafts, at: Date.now(), replyRef: execCtx.replyRef,
-          image: (ownImage ? image : undefined) ?? revising?.image,
+          drafts: a.drafts, at: Date.now(), replyRef: execCtx.replyRef, image: draftImage,
         });
       }
       // The bill photo is kept on every entry it produced; the confirmation is the receipt.
@@ -474,7 +517,7 @@ export class MessageHandler {
         return;
       }
       // clarify / error / noop: handled exactly like an executed result
-      return this.finishResult(d.result, intent, execCtx, chatJid, pkey, msg, reacted);
+      return this.finishResult(d.result, intent, execCtx, chatJid, pkey, msg, reacted, { reason, image: keptImage });
     }
 
     const result = await this.service.execute(intent, execCtx);
@@ -491,7 +534,9 @@ export class MessageHandler {
     chatJid: string,
     pkey: string,
     msg: WAMessage,
-    reacted: boolean
+    reacted: boolean,
+    /** Set when the result came from a draft preview: a clarify answer re-drafts. */
+    draft?: PendingClarify["draft"]
   ) {
     if (process.env.SPLIX_DEBUG && result.reply) {
       console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
@@ -504,6 +549,7 @@ export class MessageHandler {
         candidates: result.clarify.candidates,
         at: Date.now(),
         replyRef: execCtx.replyRef,
+        draft,
       });
     }
     const sent = await this.deliver(chatJid, result.reply, result.toGroup, msg);
@@ -523,9 +569,14 @@ export class MessageHandler {
     for (const d of p.drafts) {
       const result = await this.service.execute(d.intent, ctx);
       if (result.clarify) {
+        // The people changed since the draft was shown: the answer re-drafts it
+        // for another "yes"; drafts not reached yet stay pending alongside.
         this.pendingClarify.set(pkey, {
           intent: d.intent, ref: result.clarify.ref, candidates: result.clarify.candidates, at: Date.now(), replyRef: p.replyRef,
+          draft: { reason: "force", image: p.image },
         });
+        const rest = p.drafts.slice(p.drafts.indexOf(d) + 1);
+        if (rest.length) this.pendingConfirm.set(pkey, { ...p, drafts: rest, at: Date.now() });
       }
       const photoNote = result.txRef ? this.keepPhoto(p.image, [result.txRef], ctx) : undefined;
       const text = [result.reply, photoNote].filter(Boolean).join("\n");

@@ -408,11 +408,16 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   assert.match(lastTo(G), /^📝 Check this before I record it:\n⚠️ ₹2,50,000 is unusually large\.\n\*villa\* ₹2,50,000 · paid by Snehith\nSplit: Snehith ₹83,333\.34 · Ravi ₹83,333\.33 · Anu ₹83,333\.33\n/); // 2,50,000 ÷ 3 isn't even → exact shares
   assert.equal(count(), n0);
 
-  // someone else's "yes" doesn't count; unaddressed chatter from the sender keeps the draft
+  // someone else's "yes" doesn't count — even addressed; unaddressed chatter from the sender keeps the draft
   await handler.onMessage(group(G, RAVI, "yes"));
+  assert.equal(count(), n0);
+  await handler.onMessage(group(G, RAVI, "Splix yes"));
   assert.equal(count(), n0);
   await handler.onMessage(group(G, SNEH, "one sec checking"));
   assert.equal(count(), n0);
+  // a loose word ("ok") unaddressed in a group is chatter: nothing recorded, draft kept
+  await handler.onMessage(group(G, SNEH, "ok"));
+  assert.equal(count(), n0, "unaddressed ok must not confirm");
 
   // the sender's yes records exactly the draft, and the confirmation is anchored
   await handler.onMessage(group(G, SNEH, "yes"));
@@ -446,6 +451,66 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   const n = sock.sent.length;
   await handler.onMessage(dm(ANU, "yes"));
   assert.ok(sock.sent.slice(n).some((s) => s.jid === G && s.text.startsWith("📝 *Anu* (via DM):")));
+}
+
+// ---- A clarify inside a draft: the question first, then the draft — never a straight write ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+  const count = () => ledger.history(G, 1000).length;
+  const confirmations = (from: number) => sock.sent.slice(from).filter((s) => s.jid === G && s.text.startsWith("✅"));
+
+  // Command path: a big /add naming an unknown person → who? → answer → draft → yes.
+  let n0 = count();
+  await handler.onMessage(group(G, SNEH, "Splix /add 250000 villa @chotu"));
+  assert.match(lastTo(G), /chotu/);
+  assert.equal(count(), n0);
+  await handler.onMessage(group(G, SNEH, "Ravi"));
+  assert.match(lastTo(G), /Learned: "chotu" = Ravi[\s\S]*📝 Check this before I record it:\n⚠️ ₹2,50,000 is unusually large\./);
+  assert.equal(count(), n0, "answering the clarify must not record");
+  let n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1);
+  assert.match(confirmations(n)[0]?.text ?? "", /\*villa\* — ₹2,50,000[\s\S]*Ravi/);
+
+  // Agent path: a confirm:true add naming an unknown person → who? → answer → draft (no LLM), then yes.
+  n0 = count();
+  llm.script = [llmCalls([{ id: "c1", name: "add_expense", input: { amount: 500, description: "boat ride", payer: "me", participants: ["me", "pappu"], splitMode: "equal", confirm: true } }])];
+  await handler.onMessage(group(G, SNEH, "Splix boat ride 500 with pappu, roughly"));
+  assert.match(lastTo(G), /pappu/);
+  await handler.onMessage(group(G, SNEH, "Anu"));
+  assert.match(lastTo(G), /📝 Check this before I record it:\n\*boat ride\* ₹500/);
+  assert.equal(count(), n0, "an agent clarify answer must draft, not write");
+  n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1);
+  assert.match(confirmations(n)[0]?.text ?? "", /\*boat ride\* — ₹500/);
+  assert.equal(llm.script.length, 0);
+
+  // "yes" that hits a clarify (a name left the roster since the draft) stops there:
+  // nothing after it is recorded; the answer re-drafts it with the rest still pending.
+  n0 = count();
+  const add = (id: string, amount: number, description: string, participants: unknown) =>
+    ({ id, name: "add_expense", input: { amount, description, payer: "me", participants, splitMode: "equal", confirm: true } });
+  llm.script = [llmCalls([add("k1", 900, "kayak", ["me", "Anu"]), add("k2", 300, "snorkel", "all")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix kayak 900 with Anu and snorkel 300, roughly"));
+  assert.match(lastTo(G), /📝 Check these before I record them:/);
+  ledger.syncMembers(G, [SNEH, RAVI]);
+  try {
+    n = sock.sent.length;
+    await handler.onMessage(group(G, SNEH, "yes"));
+    assert.equal(count(), n0, "nothing past the clarify is recorded");
+    assert.equal(confirmations(n).length, 0);
+    assert.match(lastTo(G), /Anu/);
+    await handler.onMessage(group(G, SNEH, "Ravi"));
+    assert.match(lastTo(G), /📝 Check these before I record them:\n1\. \*snorkel\* ₹300[\s\S]*\n2\. \*kayak\* ₹900/);
+    assert.equal(count(), n0);
+    n = sock.sent.length;
+    await handler.onMessage(group(G, SNEH, "yes"));
+    assert.equal(count(), n0 + 2);
+    assert.equal(confirmations(n).length, 2);
+  } finally {
+    ledger.syncMembers(G, [SNEH, RAVI, ANU]);
+  }
 }
 
 // ---- Drafts from the agent: several at once, revisions, a bill photo ----

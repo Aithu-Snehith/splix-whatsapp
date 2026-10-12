@@ -14,7 +14,7 @@ import type { Ledger } from "../core/ledger.js";
 import type { Member } from "../core/names.js";
 import type { ToolDef } from "./provider.js";
 import { fmtMoney } from "../core/service.js";
-import { needsDraft, type Draft } from "../core/draft.js";
+import { needsDraft, type Draft, type DraftReason } from "../core/draft.js";
 
 const person = (desc: string) => ({ type: "string", description: desc });
 const groupName = {
@@ -236,7 +236,11 @@ export interface ToolOutcome {
   txRef?: { kind: "expense" | "settlement"; id: number };
   toGroup?: { jid: string; name: string; text: string };
   /** Unresolvable person reference: the loop aborts and the handler asks. */
-  clarify?: { ref: string; candidates: Member[]; intent: Intent; question: string };
+  clarify?: {
+    ref: string; candidates: Member[]; intent: Intent; question: string;
+    /** Set when the write was held for a draft: the answer must re-draft it, never write. */
+    draftReason?: DraftReason;
+  };
   /** Not written: shown to the user as a draft awaiting "yes". */
   draft?: Draft;
 }
@@ -488,7 +492,7 @@ export async function executeTool(
     // Not draftable: a clarify, an error, or a noop (nothing would change).
     // The dry run was rolled back, so these go through the normal result
     // handling as clarify / err / plain-content outcomes — never a write.
-    return outcomeFor(name, intent, d.result, tctx);
+    return outcomeFor(name, intent, d.result, tctx, reason);
   }
 
   const result = await service.execute(intent, exec);
@@ -496,7 +500,7 @@ export async function executeTool(
 }
 
 /** A Service result as the tool outcome the loop and the model see. */
-function outcomeFor(name: string, intent: Intent, result: ExecResult, tctx: ToolCtx): ToolOutcome {
+function outcomeFor(name: string, intent: Intent, result: ExecResult, tctx: ToolCtx, draftReason?: DraftReason): ToolOutcome {
   const { exec, service, ledger } = tctx;
 
   if (result.clarify) {
@@ -507,6 +511,7 @@ function outcomeFor(name: string, intent: Intent, result: ExecResult, tctx: Tool
         candidates: result.clarify.candidates,
         intent,
         question: result.reply ?? `Who is "${result.clarify.ref}"?`,
+        draftReason,
       },
     };
   }

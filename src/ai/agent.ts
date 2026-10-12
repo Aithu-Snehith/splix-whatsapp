@@ -10,7 +10,7 @@ import type { Member } from "../core/names.js";
 import type { ImageInput, ParseContext } from "./parser.js";
 import { isReasoningModel, type AgentTurn, type ProviderAdapter } from "./provider.js";
 import { AGENT_TOOLS, executeTool } from "./tools.js";
-import { draftMessage, type Draft } from "../core/draft.js";
+import { draftMessage, type Draft, type DraftReason } from "../core/draft.js";
 import { agentSystemPrompt } from "./prompt.js";
 
 export interface AgentDeps {
@@ -27,7 +27,8 @@ export interface AgentResult {
   txRefs?: { kind: "expense" | "settlement"; id: number }[];
   toGroup?: { jid: string; name: string; text: string };
   /** Loop stopped to ask "who did you mean?" — handler stashes this. */
-  clarify?: { ref: string; candidates: Member[]; intent: Intent };
+  /** draftReason: the write was being drafted — the answer re-drafts it, never writes. */
+  clarify?: { ref: string; candidates: Member[]; intent: Intent; draftReason?: DraftReason };
   /** Writes held as drafts until the sender says yes. */
   drafts?: Draft[];
 }
@@ -153,7 +154,10 @@ export async function runAgent(
           continue;
         }
         if (outcome.clarify) {
-          clarify = { ref: outcome.clarify.ref, candidates: outcome.clarify.candidates, intent: outcome.clarify.intent };
+          clarify = {
+            ref: outcome.clarify.ref, candidates: outcome.clarify.candidates, intent: outcome.clarify.intent,
+            draftReason: outcome.clarify.draftReason,
+          };
           pauseQuestion = outcome.clarify.question;
           results.push({ id: call.id, content: outcome.content, isError: true });
           continue;
