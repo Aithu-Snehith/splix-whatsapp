@@ -133,15 +133,20 @@ export class Service {
         case "stats":
           return this.stats(intent.groupName, ctx);
         case "set_alias": {
-          if (intent.target && ctx.isGroup) {
-            // Teach a nickname for someone else — never changes their display name.
-            const targetJid = this.resolve(intent.target, ctx.chatJid, ctx);
+          if (intent.target) {
+            // Teach a nickname for someone else — never changes their display
+            // name. Nicknames live per group, so a DM resolves the group first
+            // (asking "Which group?" when it can't tell) instead of falling
+            // through to renaming the sender.
+            const group = this.targetGroup(intent.groupName, ctx);
+            const targetJid = this.resolve(intent.target, group.jid, ctx);
             if (targetJid === ctx.senderJid) {
               this.ledger.setAlias(ctx.senderJid, intent.alias);
               return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };
             }
-            this.ledger.learnNickname(ctx.chatJid, intent.alias, targetJid);
-            return { reply: `Noted — "${intent.alias}" means ${this.ledger.displayName(targetJid)} here. 👍` };
+            this.ledger.learnNickname(group.jid, intent.alias, targetJid);
+            const where = ctx.isGroup ? "here" : `in *${group.name}*`;
+            return { reply: `Noted — "${intent.alias}" means ${this.ledger.displayName(targetJid)} ${where}. 👍` };
           }
           this.ledger.setAlias(ctx.senderJid, intent.alias);
           return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };

@@ -454,6 +454,7 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
         type: "set_alias",
         alias: String(raw.alias).slice(0, 40),
         target: target && !/^(me|i|myself|self)$/i.test(target) ? target : undefined,
+        groupName: raw.groupName ? String(raw.groupName) : undefined,
       };
     }
     case "list_groups":

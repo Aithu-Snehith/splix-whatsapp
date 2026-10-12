@@ -151,6 +151,8 @@ export interface SetAliasIntent {
    * Otherwise a reference to another group member ("Snehith", "@9198...").
    */
   target?: string;
+  /** For DM: which group the nickname belongs to, by name. */
+  groupName?: string;
 }
 
 export interface ListGroupsIntent {

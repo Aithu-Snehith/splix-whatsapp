@@ -113,6 +113,7 @@ export const AGENT_TOOLS: ToolDef[] = [
       properties: {
         alias: { type: "string", description: "The nickname to assign" },
         target: person("Who the nickname is for. Omit if the sender renames themselves."),
+        groupName,
       },
       required: ["alias"],
     },
@@ -420,6 +421,7 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
         type: "set_alias",
         alias: String(a.alias).slice(0, 40),
         target: target && !/^(me|i|myself|self)$/i.test(target) ? target : undefined,
+        groupName: gn,
       };
     }
     case "settle_all":
