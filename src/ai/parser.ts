@@ -46,6 +46,7 @@ const INTENT_SCHEMA = {
           "settle",
           "balance",
           "history",
+          "changes",
           "undo",
           "delete_entry",
           "edit_entry",
@@ -88,7 +89,7 @@ const INTENT_SCHEMA = {
         type: "string",
         description: "If the user names a group (mostly in DM), the group name as written",
       },
-      limit: { type: "number", description: "history: how many entries" },
+      limit: { type: "number", description: "history/changes: how many entries" },
       ref: {
         type: "string",
         description:
@@ -202,7 +203,7 @@ Rules:
 - "undo" alone (no reply context) → undo (removes the latest entry). A bare complaint like "this is wrong" with NO reply context → type "none" with a reply asking which entry they mean (they can quote it or give its ref).
 - Amounts like "1.2k" → 1200. Ignore currency symbols; just the number. Preserve decimals EXACTLY: "449.99" → 449.99, never round or truncate.
 - "I paid B 500" / "sent B 500" / "settled with B" / "gave B 500 back" / "A transferred 500 to B" → settle intent (from A or "me", to B). A settlement repays a debt; it is NOT a shared expense.
-- Questions like "who owes what", "hisab", "balance?" → balance. "what did we spend" → stats. "show expenses" → history.
+- Questions like "who owes what", "hisab", "balance?" → balance. "what did we spend" → stats. "show expenses" → history. "who changed/deleted X", "what changed", "audit" → changes.
 - "how much do I owe" / "my balance": in a GROUP → balance; in a DM → overall. NEVER refuse a money question — every owe/balance/spend question maps to balance, overall, history, or stats.
 - DM only: "what do I owe overall / across groups" → overall; "my groups" → list_groups. If the user names a group ("in goa trip"), set groupName.
 - "web ledger" / "dashboard" / "link to the ledger" → web_ledger. "new link" / "rotate the link" → web_ledger with rotate true.
@@ -437,6 +438,12 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
         groupName: raw.groupName ? String(raw.groupName) : undefined,
       };
     }
+    case "changes":
+      return {
+        type: "changes",
+        limit: raw.limit ? Number(raw.limit) : undefined,
+        groupName: raw.groupName ? String(raw.groupName) : undefined,
+      };
     case "balance":
     case "history":
     case "undo":
@@ -454,6 +461,7 @@ function normalizeIntent(raw: Record<string, unknown>): Intent {
         type: "set_alias",
         alias: String(raw.alias).slice(0, 40),
         target: target && !/^(me|i|myself|self)$/i.test(target) ? target : undefined,
+        groupName: raw.groupName ? String(raw.groupName) : undefined,
       };
     }
     case "list_groups":

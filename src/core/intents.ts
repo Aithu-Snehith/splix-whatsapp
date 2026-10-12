@@ -10,6 +10,7 @@ export type Intent =
   | SettleAllIntent
   | BalanceIntent
   | HistoryIntent
+  | ChangesIntent
   | UndoIntent
   | DeleteEntryIntent
   | EditEntryIntent
@@ -82,6 +83,13 @@ export interface HistoryIntent {
   groupName?: string;
 }
 
+/** Who changed what: the group's activity log, newest first. */
+export interface ChangesIntent {
+  type: "changes";
+  groupName?: string;
+  limit?: number;
+}
+
 export interface UndoIntent {
   type: "undo";
   groupName?: string;
@@ -151,6 +159,8 @@ export interface SetAliasIntent {
    * Otherwise a reference to another group member ("Snehith", "@9198...").
    */
   target?: string;
+  /** For DM: which group the nickname belongs to, by name. */
+  groupName?: string;
 }
 
 export interface ListGroupsIntent {
@@ -177,4 +187,9 @@ export interface NoneIntent {
   type: "none";
   /** Optional reply if the bot was directly addressed but no action matched. */
   reply?: string;
+}
+
+/** The group an intent names explicitly, if its type carries one. */
+export function intentGroupName(intent: Intent): string | undefined {
+  return "groupName" in intent ? intent.groupName : undefined;
 }

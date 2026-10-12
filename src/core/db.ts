@@ -76,6 +76,20 @@ export function openDb(path: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_expenses_group ON expenses(group_jid, deleted);
     CREATE INDEX IF NOT EXISTS idx_settlements_group ON settlements(group_jid, deleted);
+
+    CREATE TABLE IF NOT EXISTS activity_log (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_jid   TEXT    NOT NULL REFERENCES groups(jid),
+      actor_jid   TEXT    NOT NULL REFERENCES users(jid),
+      via         TEXT    NOT NULL,          -- 'group' | 'dm'
+      action      TEXT    NOT NULL,          -- add | settle | edit | delete | undo | link_rotate
+      kind        TEXT,                      -- 'expense' | 'settlement' | NULL
+      tx_id       INTEGER,
+      before_json TEXT,                      -- entry snapshot before the change
+      after_json  TEXT,                      -- entry snapshot after the change
+      at          INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE INDEX IF NOT EXISTS idx_activity_group ON activity_log(group_jid, id);
   `);
   migratePayers(db);
   return db;

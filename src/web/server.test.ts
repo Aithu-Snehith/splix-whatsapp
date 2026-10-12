@@ -20,6 +20,7 @@ const ledger = new Ledger(db);
 const G = "1111-2222@g.us";
 const SNEH = "919000000001@s.whatsapp.net";
 const RAVI = "919000000002@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertUser(SNEH, "Snehith");
 ledger.upsertUser(RAVI, "Ravi");
@@ -27,7 +28,7 @@ ledger.syncMembers(G, [SNEH, RAVI]);
 ledger.addExpense({
   groupJid: G, payers: [{ userJid: SNEH, paidCents: 120000 }], amountCents: 120000, description: "dinner",
   createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-});
+}, BY);
 const token = ledger.getOrCreateWebToken(G);
 
 startWebServer(ledger);
@@ -61,6 +62,19 @@ assert.ok(
 // The card Baileys actually renders comes from these two, so they must be present.
 assert.ok(html.includes('property="og:title"'), "og:title drives the link card headline");
 assert.ok(html.includes('property="og:description"'), "og:description drives the card body");
+
+// Changes section: rendered from the activity log, escaped, with its start date.
+ledger.addExpense({
+  groupJid: G, payers: [{ userJid: RAVI, paidCents: 5000 }], amountCents: 5000,
+  description: "<img src=x onerror=alert(1)>", createdBy: RAVI,
+  split: { participants: [SNEH, RAVI], mode: "equal" },
+}, { jid: RAVI, via: "dm" });
+const html2 = await (await fetch(`${base}/g/${token}`)).text();
+assert.ok(html2.includes("<h2>Changes</h2>"), "Changes section missing");
+assert.ok(html2.includes("Ravi (DM) ➕ added e"), "DM change missing");
+assert.ok(html2.includes("Recorded since"), "start date missing");
+assert.ok(!html2.includes("<img src=x"), "descriptions must be escaped");
+assert.ok(html2.includes("<b>&#60;img"), "WhatsApp *bold* becomes <b>, after escaping");
 
 // Capability URLs: an unknown or malformed token must reveal nothing.
 assert.equal((await fetch(`${base}/g/notarealtoken0000000000`)).status, 404);

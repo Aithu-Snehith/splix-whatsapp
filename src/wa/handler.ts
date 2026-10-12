@@ -1,7 +1,8 @@
 import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata } from "@whiskeysockets/baileys";
 import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
-import { Service, helpText, type ExecContext } from "../core/service.js";
+import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext } from "../core/service.js";
+import { groupNotes } from "../core/activity.js";
 import { parseCommand } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
@@ -24,6 +25,8 @@ interface PendingClarify {
   ref: string;
   candidates: Member[];
   at: number;
+  /** The entry the original message replied to — the answer usually isn't a reply. */
+  replyRef?: ExecContext["replyRef"];
 }
 
 export class MessageHandler {
@@ -32,7 +35,7 @@ export class MessageHandler {
   /** Unanswered "who did you mean?" questions, keyed by chat|sender. */
   private pendingClarify = new Map<string, PendingClarify>();
   /** Big-amount writes awaiting an explicit "yes", keyed by chat|sender. */
-  private pendingConfirm = new Map<string, { intent: Intent; at: number }>();
+  private pendingConfirm = new Map<string, { intent: Intent; at: number; replyRef?: ExecContext["replyRef"] }>();
   /** Recent user/bot exchanges per chat, rendered into the agent's prompt. */
   private recentChat = new Map<string, { who: string; text: string; at: number }[]>();
   /** LLM backend for the agent loop (null when no API key is configured). */
@@ -96,6 +99,19 @@ export class MessageHandler {
   }
 
   /**
+   * Re-read a group's roster now, so DM access follows membership the moment
+   * someone is removed — not whenever the group next speaks. Never throws:
+   * if the bot itself was removed the fetch fails and memberships stay as-is.
+   */
+  async refreshGroup(jid: string) {
+    try {
+      await this.groupMeta(jid, true);
+    } catch (err) {
+      console.error(`roster refresh failed for ${jid}:`, err);
+    }
+  }
+
+  /**
    * Queue per chat: two quick messages in one group must not interleave
    * (the agent loop reads and writes the ledger mid-flight). Different chats
    * still run concurrently.
@@ -104,12 +120,58 @@ export class MessageHandler {
     const key = msg.key.remoteJid ?? "global";
     const prev = this.chatQueues.get(key) ?? Promise.resolve();
     const run = prev.then(
-      () => this.handleMessage(msg),
-      () => this.handleMessage(msg)
+      () => this.handleAndMirror(msg),
+      () => this.handleAndMirror(msg)
     );
     // The stored tail must never reject, or the whole queue would stick.
     this.chatQueues.set(key, run.then(() => undefined, () => undefined));
     return run;
+  }
+
+  /**
+   * Handle a message; if it was a DM, tell each affected group what the
+   * sender changed. Rows are collected afterwards (by actor + via='dm'), so
+   * every write path is covered: agent tool calls, "yes" confirmations and
+   * clarify answers alike. One chat's messages run one at a time, so the
+   * bookmark can't pick up another message's writes.
+   */
+  private async handleAndMirror(msg: WAMessage): Promise<void> {
+    const chatJid = msg.key.remoteJid;
+    const isDm = !!chatJid && !msg.key.fromMe && !isGroupJid(chatJid) &&
+      chatJid !== "status@broadcast" && !chatJid.endsWith("@newsletter");
+    const mark = isDm ? this.ledger.lastActivityId() : 0;
+    try {
+      await this.handleMessage(msg);
+    } finally {
+      if (isDm) {
+        try {
+          await this.mirrorDmChanges(chatJid!, canonicalJid(msg.key.remoteJidAlt, chatJid!), mark);
+        } catch (err) {
+          console.error("DM change mirroring failed:", err);
+        }
+      }
+    }
+  }
+
+  private async mirrorDmChanges(chatJid: string, senderJid: string, mark: number) {
+    const rows = this.ledger.activitySince(mark, senderJid, "dm");
+    if (rows.length === 0) return;
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    for (const note of groupNotes(rows, nameOf, nameOf(senderJid))) {
+      try {
+        const sent = await this.send(note.groupJid, note.text);
+        if (note.anchor && sent?.key?.id)
+          this.ledger.rememberMessageRef(sent.key.id, note.groupJid, note.anchor.kind, note.anchor.txId);
+      } catch (err) {
+        console.error(`DM change note to ${note.groupJid} failed:`, err);
+        const name = this.ledger.groupsOf(senderJid).find((g) => g.jid === note.groupJid)?.name ?? "the group";
+        try {
+          await this.send(chatJid, `⚠️ Saved, but I couldn't tell *${name}* — am I still in it?`);
+        } catch {
+          /* the DM itself is unreachable — nothing more to do */
+        }
+      }
+    }
   }
 
   private async handleMessage(msg: WAMessage): Promise<void> {
@@ -162,17 +224,22 @@ export class MessageHandler {
     // text so the LLM has the conversational context ("idhi tappu" → about what?),
     // and trace it to the exact ledger entry the replied-to confirmation anchors.
     const isReplyToBot = !!ctxInfo?.participant && bot.has(bareId(ctxInfo.participant));
-    let quotedFromBot = isReplyToBot
-      ? (ctxInfo?.quotedMessage?.conversation ??
-        ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
-        undefined)
-      : undefined;
+    // In a DM, any quote is of this 1:1 chat, and message_refs only holds the
+    // bot's own confirmations (looked up per chat) — so don't depend on
+    // WhatsApp filling contextInfo.participant for DM quotes.
     const replyRef =
-      isReplyToBot && ctxInfo?.stanzaId
+      (isReplyToBot || !isGroup) && ctxInfo?.stanzaId
         ? (() => {
             const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
             return hit && hit.groupJid === chatJid ? { kind: hit.kind, id: hit.txId } : undefined;
           })()
+        : undefined;
+    // A message_refs hit in a DM means the quote was the bot's own confirmation.
+    let quotedFromBot =
+      isReplyToBot || (!isGroup && !!replyRef)
+        ? (ctxInfo?.quotedMessage?.conversation ??
+          ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
+          undefined)
         : undefined;
     if (replyRef && quotedFromBot) {
       quotedFromBot += `\n[this message refers to ledger entry ${replyRef.kind === "expense" ? "e" : "s"}${replyRef.id}]`;
@@ -199,18 +266,27 @@ export class MessageHandler {
       }
       if (answeredJid) {
         this.pendingClarify.delete(pkey);
-        // Learn the nickname from this exchange (group-scoped — nicknames live
-        // per group, so a DM clarify skips learning), then finish the request.
+        // Rerun in the original message's context: its reply anchor, not
+        // this answer's (which usually quotes nothing).
+        const rerunCtx = { ...execCtx, replyRef: pending.replyRef };
+        // Learn the nickname where the request acts: this group, or — from a
+        // DM — the group the pending request resolves to. Without it a DM
+        // rerun fails on the same name and the conversation dead-ends.
+        const target = isGroup
+          ? { jid: chatJid, name: "" }
+          : this.service.groupForIntent(pending.intent, rerunCtx);
         let learned: string | undefined;
-        if (isGroup) {
+        if (target) {
           try {
-            this.ledger.learnNickname(chatJid, pending.ref, answeredJid);
-            learned = `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}.`;
+            this.ledger.learnNickname(target.jid, pending.ref, answeredJid);
+            learned =
+              `👍 Learned: "${pending.ref}" = ${this.ledger.displayName(answeredJid)}` +
+              (isGroup ? "." : ` in *${target.name}*.`);
           } catch (err) {
             console.error("learnNickname failed:", err);
           }
         }
-        const result = await this.service.execute(pending.intent, execCtx);
+        const result = await this.service.execute(pending.intent, rerunCtx);
         const text = [learned, result.reply].filter(Boolean).join("\n") || `👍 Got it.`;
         const sent = await this.send(chatJid, text, msg);
         if (result.txRef && sent?.key?.id) {
@@ -227,7 +303,10 @@ export class MessageHandler {
       const answer = cleanText.trim().toLowerCase();
       if (/^(yes|yeah|yep|yup|y|ok|okay|haan|ha|confirm|sure|go ahead|do it)[.! ]*$/.test(answer)) {
         this.pendingConfirm.delete(pkey);
-        const result = await this.service.execute(confirmPending.intent, execCtx);
+        const result = await this.service.execute(confirmPending.intent, {
+          ...execCtx,
+          replyRef: confirmPending.replyRef,
+        });
         if (result.reply) {
           const sent = await this.send(chatJid, result.reply, msg);
           if (result.txRef && sent?.key?.id) {
@@ -293,18 +372,16 @@ export class MessageHandler {
           ref: a.clarify.ref,
           candidates: a.clarify.candidates,
           at: Date.now(),
+          replyRef: execCtx.replyRef,
         });
       }
       if (a.needsConfirm) {
-        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now() });
+        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now(), replyRef: execCtx.replyRef });
       }
-      if (a.reply) {
-        const sent = await this.send(chatJid, a.reply, msg);
-        if (a.txRef && sent?.key?.id) {
-          this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
-        }
+      const sent = await this.deliver(chatJid, a.reply, a.toGroup, msg);
+      if (a.txRef && sent?.key?.id) {
+        this.ledger.rememberMessageRef(sent.key.id, chatJid, a.txRef.kind, a.txRef.id);
       }
-      if (a.toGroup) await this.send(a.toGroup.jid, a.toGroup.text);
       return;
     }
 
@@ -335,17 +412,15 @@ export class MessageHandler {
         ref: result.clarify.ref,
         candidates: result.clarify.candidates,
         at: Date.now(),
+        replyRef: execCtx.replyRef,
       });
     }
-    if (result.reply) {
-      const sent = await this.send(chatJid, result.reply, msg);
-      // Anchor the confirmation to its ledger entry so future replies to it
-      // target exactly that entry.
-      if (result.txRef && sent?.key?.id) {
-        this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
-      }
+    const sent = await this.deliver(chatJid, result.reply, result.toGroup, msg);
+    // Anchor the confirmation to its ledger entry so future replies to it
+    // target exactly that entry.
+    if (result.txRef && sent?.key?.id) {
+      this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
     }
-    if (result.toGroup) await this.send(result.toGroup.jid, result.toGroup.text);
   }
 
   private async parse(
@@ -383,6 +458,8 @@ export class MessageHandler {
         hisaab: { type: "balance" },
         history: { type: "history" },
         expenses: { type: "history" },
+        changes: { type: "changes" },
+        audit: { type: "changes" },
         help: { type: "help" },
         total: { type: "stats" },
         stats: { type: "stats" },
@@ -472,6 +549,31 @@ export class MessageHandler {
       console.error("image download failed:", err);
     }
     return undefined;
+  }
+
+  /**
+   * Post to the other group FIRST, then tell the sender what actually
+   * happened — a failed post (e.g. the bot was removed) must not leave a
+   * "posted ✅" behind.
+   */
+  private async deliver(
+    chatJid: string,
+    reply: string | undefined,
+    toGroup: { jid: string; name: string; text: string } | undefined,
+    quoted: WAMessage
+  ) {
+    let text = reply;
+    if (toGroup) {
+      try {
+        await this.send(toGroup.jid, toGroup.text);
+      } catch (err) {
+        console.error(`post to ${toGroup.jid} failed:`, err);
+        const posted = reminderPostedLine(toGroup.name);
+        if (text?.includes(posted)) text = text.replace(posted, reminderFailedLine(toGroup.name));
+        else text = `${text ?? ""}${text ? "\n" : ""}${reminderFailedLine(toGroup.name)}`;
+      }
+    }
+    return text ? this.send(chatJid, text, quoted) : undefined;
   }
 
   private async send(jid: string, text: string, quoted?: WAMessage) {

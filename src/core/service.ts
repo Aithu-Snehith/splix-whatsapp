@@ -1,9 +1,16 @@
-import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec, Actor } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
-import type { Intent, AddExpenseIntent, SettleIntent, EditEntryIntent } from "./intents.js";
+
+import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
 import { config } from "../config.js";
+import { describeActivityWithMeta, fmtDay } from "./activity.js";
+
+/** The DM confirmation for a reminder; the transport swaps in the failure line if the post fails. */
+export const reminderPostedLine = (groupName: string) => `Posted a reminder in *${groupName}* ✅`;
+export const reminderFailedLine = (groupName: string) =>
+  `⚠️ Couldn't post the reminder in *${groupName}* — am I still in that group?`;
 
 export interface ExecContext {
   chatJid: string;
@@ -17,7 +24,7 @@ export interface ExecContext {
 export interface ExecResult {
   reply?: string;
   /** Additional message to post into a group (e.g. DM-triggered reminder). */
-  toGroup?: { jid: string; text: string };
+  toGroup?: { jid: string; name: string; text: string };
   /**
    * Set when a person reference couldn't be resolved and the bot asked the
    * sender to clarify. The handler stashes the intent and, when the sender
@@ -87,6 +94,10 @@ export { fmtMoney } from "./ledger.js";
 export class Service {
   constructor(private ledger: Ledger) {}
 
+  private actor(ctx: ExecContext): Actor {
+    return { jid: ctx.senderJid, via: ctx.isGroup ? "group" : "dm" };
+  }
+
   async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
     const result = await this.run(intent, ctx);
     // Audit trail for every ledger write, on every path — including the handler's
@@ -122,6 +133,8 @@ export class Service {
           return this.balance(intent, ctx);
         case "history":
           return this.history(intent.limit ?? 10, intent.groupName, ctx);
+        case "changes":
+          return this.changes(intent.limit, intent.groupName, ctx);
         case "undo":
           return this.undo(intent.groupName, ctx);
         case "delete_entry":
@@ -133,15 +146,20 @@ export class Service {
         case "stats":
           return this.stats(intent.groupName, ctx);
         case "set_alias": {
-          if (intent.target && ctx.isGroup) {
-            // Teach a nickname for someone else — never changes their display name.
-            const targetJid = this.resolve(intent.target, ctx.chatJid, ctx);
+          if (intent.target) {
+            // Teach a nickname for someone else — never changes their display
+            // name. Nicknames live per group, so a DM resolves the group first
+            // (asking "Which group?" when it can't tell) instead of falling
+            // through to renaming the sender.
+            const group = this.targetGroup(intent.groupName, ctx);
+            const targetJid = this.resolve(intent.target, group.jid, ctx);
             if (targetJid === ctx.senderJid) {
               this.ledger.setAlias(ctx.senderJid, intent.alias);
               return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };
             }
-            this.ledger.learnNickname(ctx.chatJid, intent.alias, targetJid);
-            return { reply: `Noted — "${intent.alias}" means ${this.ledger.displayName(targetJid)} here. 👍` };
+            this.ledger.learnNickname(group.jid, intent.alias, targetJid);
+            const where = ctx.isGroup ? "here" : `in *${group.name}*`;
+            return { reply: `Noted — "${intent.alias}" means ${this.ledger.displayName(targetJid)} ${where}. 👍` };
           }
           this.ledger.setAlias(ctx.senderJid, intent.alias);
           return { reply: `Got it — I'll call you *${intent.alias}* from now on.` };
@@ -155,7 +173,7 @@ export class Service {
         case "web_ledger": {
           const group = this.targetGroup(intent.groupName, ctx);
           const token = intent.rotate
-            ? this.ledger.rotateWebToken(group.jid)
+            ? this.ledger.rotateWebToken(group.jid, this.actor(ctx))
             : this.ledger.getOrCreateWebToken(group.jid);
           const url = `${config.webBase}/g/${token}`;
           return {
@@ -174,14 +192,19 @@ export class Service {
     } catch (err) {
       if (err instanceof NameResolutionError) {
         // Don't dead-end — ask, so the answer can teach us the nickname.
-        // In a DM there's no chat roster; offer people from the sender's groups.
+        // In a DM there's no chat roster: offer the target group's people when
+        // it's known, else people from the sender's groups. Within a known target
+        // group, never someone from another group: that would make the learned nickname point at a non-member.
+        const scoped = ctx.isGroup ? undefined : this.groupForIntent(intent, ctx);
         const pool = ctx.isGroup
           ? this.ledger.members(ctx.chatJid)
-          : [
-              ...new Map(
-                this.ledger.groupsOf(ctx.senderJid).flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])
-              ).values(),
-            ];
+          : scoped
+            ? this.ledger.members(scoped.jid)
+            : [
+                ...new Map(
+                  this.ledger.groupsOf(ctx.senderJid).flatMap((g) => this.ledger.members(g.jid)).map((m) => [m.jid, m])
+                ).values(),
+              ];
         const candidates = err.candidates.length
           ? err.candidates
           : pool.filter((m) => m.jid !== ctx.senderJid);
@@ -199,6 +222,15 @@ export class Service {
     }
   }
 
+  /** The group an intent would act on, or undefined while that's still open (DM, several groups, none named). */
+  groupForIntent(intent: Intent, ctx: ExecContext): { jid: string; name: string } | undefined {
+    try {
+      return this.targetGroup(intentGroupName(intent), ctx);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Resolve which group a DM-issued (or group) intent targets. */
   targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
     if (ctx.isGroup) {
@@ -207,6 +239,13 @@ export class Service {
     const groups = this.ledger.groupsOf(ctx.senderJid);
     if (groups.length === 0) throw new Error("I don't see you in any groups yet — add me to one first.");
     if (groupName) return resolveGroup(groupName, groups);
+    // Replying to a confirmation scopes the DM to that entry's group — but
+    // only a group the sender is still in.
+    if (ctx.replyRef) {
+      const g = this.ledger.entryGroup(ctx.replyRef.kind, ctx.replyRef.id);
+      const mine = groups.find((x) => x.jid === g);
+      if (mine) return mine;
+    }
     if (groups.length === 1) return groups[0];
     throw new Error(
       `Which group? You're in: ${groups.map((g) => g.name).join(", ")}. Say e.g. "balance in ${groups[0].name}".`
@@ -326,7 +365,7 @@ export class Service {
         description: intent.description,
         createdBy: ctx.senderJid,
         split: { participants: parts, mode: "exact", values: shares },
-      });
+      }, this.actor(ctx));
       const perLine = rec.splits
         .map((s) => `${this.ledger.displayName(s.userJid)} ${fmtMoney(s.shareCents)}`)
         .join(", ");
@@ -372,7 +411,7 @@ export class Service {
       description: intent.description,
       createdBy: ctx.senderJid,
       split: { participants, mode: intent.splitMode, values },
-    });
+    }, this.actor(ctx));
 
     const per = rec.splits[0]?.shareCents ?? 0;
     const uniform = rec.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
@@ -399,7 +438,7 @@ export class Service {
     const to = this.resolve(intent.to, group.jid, ctx);
     if (from === to) throw new Error("Can't settle with yourself 🙂");
     const amountCents = toCents(intent.amount);
-    const id = this.ledger.addSettlement({ groupJid: group.jid, fromJid: from, toJid: to, amountCents, note: intent.note });
+    const id = this.ledger.addSettlement({ groupJid: group.jid, fromJid: from, toJid: to, amountCents, note: intent.note }, this.actor(ctx));
     return {
       reply:
         `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
@@ -426,7 +465,7 @@ export class Service {
         toJid: t.to,
         amountCents: t.amountCents,
         note: "settle all",
-      });
+      }, this.actor(ctx));
       lines.push(
         `🤝 ${this.ledger.displayName(t.from)} paid ${this.ledger.displayName(t.to)} ${fmtMoney(t.amountCents)} _(s${lastId})_`
       );
@@ -458,6 +497,21 @@ export class Service {
     };
   }
 
+  private changes(limit: number | undefined, groupName: string | undefined, ctx: ExecContext): ExecResult {
+    const group = this.targetGroup(groupName, ctx);
+    const n = limit !== undefined && Number.isFinite(limit) ? Math.min(Math.max(1, Math.floor(limit)), 50) : 10;
+    const since = this.ledger.firstActivityAt();
+    const rows = this.ledger.activityFor(group.jid, n);
+    if (rows.length === 0)
+      return { reply: since ? `No changes recorded yet — history started ${fmtDay(since)}.` : "No changes recorded yet." };
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    return {
+      reply:
+        `*Changes — ${group.name}*\n${rows.map((r) => describeActivityWithMeta(r, nameOf)).join("\n")}` +
+        (since ? `\n_History is recorded from ${fmtDay(since)}._` : ""),
+    };
+  }
+
   private history(limit: number, groupName: string | undefined, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(groupName, ctx);
     const fmtDate = (ts: number) =>
@@ -483,7 +537,7 @@ export class Service {
     // "undo" while replying to a specific confirmation targets THAT entry.
     if (ctx.replyRef) return this.deleteEntry(undefined, groupName, ctx);
     const group = this.targetGroup(groupName, ctx);
-    const rec = this.ledger.undoLastActivity(group.jid);
+    const rec = this.ledger.undoLastActivity(group.jid, this.actor(ctx));
     if (!rec) return { reply: "Nothing to undo." };
     const what = rec.kind === "settlement" ? "settlement" : "expense";
     return { reply: `🗑️ Removed last ${what}: ${rec.text} ${fmtMoney(rec.amountCents)}` };
@@ -533,7 +587,7 @@ export class Service {
   private deleteEntry(ref: string | undefined, groupName: string | undefined, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(groupName, ctx);
     const entry = this.resolveEntry(ref, group.jid, ctx);
-    this.ledger.deleteEntry(entry.kind, entry.id, group.jid);
+    this.ledger.deleteEntry(entry.kind, entry.id, group.jid, this.actor(ctx));
     const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
     return { reply: `🗑️ Removed ${tag}: ${entry.text} ${fmtMoney(entry.amountCents)}` };
   }
@@ -578,7 +632,7 @@ export class Service {
         description: intent.description,
         fromJid,
         toJid,
-      });
+      }, this.actor(ctx));
       const s = this.ledger.getSettlement(entry.id)!;
       return {
         reply: `✏️ Updated ${tag}: ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)}`,
@@ -648,7 +702,7 @@ export class Service {
       description: intent.description,
       payers,
       split,
-    });
+    }, this.actor(ctx));
 
     // Show the resulting split in full: the bot claiming a change it didn't
     // make is exactly what this reply exists to make impossible.
@@ -683,7 +737,7 @@ export class Service {
     );
     const text = `🔔 *Gentle reminder — pending dues:*\n${lines.join("\n")}\n_Say "I paid <name> <amount>" once done._`;
     if (ctx.isGroup) return { reply: text };
-    return { reply: `Posted a reminder in *${group.name}* ✅`, toGroup: { jid: group.jid, text } };
+    return { reply: reminderPostedLine(group.name), toGroup: { jid: group.jid, name: group.name, text } };
   }
 
   private overall(ctx: ExecContext): ExecResult {
@@ -715,6 +769,7 @@ ${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normall
 • "Ravi paid 800 for cabs, everyone except Anu"
 • "I paid Ravi 500" _(records a settlement)_
 • "balance" · "history" · "undo" · "total"
+• "changes" — who changed what, and when
 • "dashboard" — live web ledger link
 • "call me <name>" to set your name
 

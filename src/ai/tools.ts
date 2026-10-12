@@ -113,6 +113,7 @@ export const AGENT_TOOLS: ToolDef[] = [
       properties: {
         alias: { type: "string", description: "The nickname to assign" },
         target: person("Who the nickname is for. Omit if the sender renames themselves."),
+        groupName,
       },
       required: ["alias"],
     },
@@ -188,6 +189,12 @@ export const AGENT_TOOLS: ToolDef[] = [
     schema: { type: "object", properties: { limit: { type: "number" }, groupName } },
   },
   {
+    name: "get_changes",
+    description:
+      "Who changed what in the ledger: recent adds, edits (with old → new values), deletes, undos and settlements — who did it, when, and whether from a DM. Use for 'who deleted…', 'what changed', 'audit'.",
+    schema: { type: "object", properties: { limit: { type: "number" }, groupName } },
+  },
+  {
     name: "get_roster",
     description: "Who is in this group: display names, phone numbers, and learned nicknames.",
     schema: { type: "object", properties: {} },
@@ -216,7 +223,7 @@ export interface ToolOutcome {
   /** User-visible confirmation line (write tools) — shown verbatim. */
   confirmation?: string;
   txRef?: { kind: "expense" | "settlement"; id: number };
-  toGroup?: { jid: string; text: string };
+  toGroup?: { jid: string; name: string; text: string };
   /** Unresolvable person reference: the loop aborts and the handler asks. */
   clarify?: { ref: string; candidates: Member[]; intent: Intent; question: string };
   /** Suspiciously large amount: nothing was written; the handler asks for a "yes". */
@@ -420,6 +427,7 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
         type: "set_alias",
         alias: String(a.alias).slice(0, 40),
         target: target && !/^(me|i|myself|self)$/i.test(target) ? target : undefined,
+        groupName: gn,
       };
     }
     case "settle_all":
@@ -459,6 +467,8 @@ function buildIntent(name: string, a: Record<string, unknown>): Intent | string 
       return { type: "web_ledger", rotate: a.rotate === true, groupName: gn };
     case "get_balances":
       return { type: "balance", groupName: gn };
+    case "get_changes":
+      return { type: "changes", limit: a.limit ? Number(a.limit) : undefined, groupName: gn };
     case "get_history":
       return { type: "history", limit: a.limit ? Number(a.limit) : undefined, groupName: gn };
     case "get_stats":

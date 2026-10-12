@@ -69,18 +69,23 @@ Use whatever you call people — short forms and nicknames are fine.
 Say `dashboard` (or `web ledger`) — the bot shares a **read-only live web page**
 for the group: balances, settle plan, full activity. Anyone with the link can
 view it; say `new link` to invalidate a leaked link. All edits still happen in chat.
+The page also has a **Changes** section showing who changed what (edits, deletes, DM changes).
 
 ## Other things it understands
 
-`history` · `undo` (removes the last expense) · `total` / `stats` · `help`
+`history` · `undo` (removes the last expense) · `changes` / `audit` · `total` / `stats` · `help`
 
 ## DM the bot directly
 
 - `what do I owe overall?` — net position across all your groups
 - `balance in Goa Trip` — any group's balances, privately
 - `paid 500 for snacks in Flat 402` — log remotely into a group
+- Reply to any of my confirmations to fix or undo that entry
+- `call Ravi bhai in Goa Trip` — teach a nickname
 - `my groups` — list groups it shares with you
 - `remind everyone in Flat 402` — nudge a group from DM
+- `changes` / `audit` — see who changed what in a group's ledger
+- Changes you make from a DM are announced in that group with a 📝 note
 
 ## Fallback commands (work even without AI)
 
