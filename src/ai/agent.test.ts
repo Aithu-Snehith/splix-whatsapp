@@ -22,6 +22,7 @@ const G = "1111-2222@g.us";
 const SNEH = "919000000001@s.whatsapp.net";
 const RAVI = "919000000002@s.whatsapp.net";
 const ANU = "919000000003@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertUser(SNEH, "Snehith");
@@ -272,7 +273,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 10000 }], amountCents: 10000, description: "gate-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 500000 } }]),
   ]);
@@ -288,7 +289,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 5000 }], amountCents: 5000, description: "unlicensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900 } }]),
   ]);
@@ -304,7 +305,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 200000 }], amountCents: 200000, description: "licensed-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 200 } }]),
     end(),
@@ -320,7 +321,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000, description: "shorthand-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 1200 } }]),
     end(),
@@ -338,7 +339,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "matrimony",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, participants: ["Snehith"] } }]),
     end(),
@@ -359,7 +360,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: RAVI, paidCents: 40000 }], amountCents: 40000, description: "dinner",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newDescription: "dinner (Snehith owes full)" } }]),
     end(),
@@ -432,7 +433,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "tool-repayer",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
@@ -462,7 +463,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000, description: "noop-edit-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}` } }]),
@@ -489,7 +490,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-total-not-licensed",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
@@ -512,7 +513,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-exploit-regression",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
@@ -530,7 +531,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-occurrence-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
@@ -547,7 +548,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "brake2-unstated-payer-test",
     createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
@@ -625,7 +626,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "malformed-newpayers-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   let toolResult: { id: string; content: string; isError?: boolean } | undefined;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
@@ -660,7 +661,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-consistent-total-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 600,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
@@ -690,7 +691,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-exploit-still-blocked",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
@@ -716,7 +717,7 @@ const toolTurns = (call: ChatCall) =>
   const rec = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 90000 }], amountCents: 90000, description: "t2-single-payer-qualifier-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900,
       newPayers: [{ name: "Snehith", amount: 900 }] } }]),

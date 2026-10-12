@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { openDb } from "./db.js";
-import { Ledger } from "./ledger.js";
+import { Ledger, type ExpenseSnap, type SettlementSnap } from "./ledger.js";
 import { Service } from "./service.js";
 import { equalShares, weightedShares, simplifyDebts } from "./simplify.js";
 import { resolvePerson, NameResolutionError } from "./names.js";
@@ -22,6 +22,7 @@ const G = "1111-2222@g.us";
 const SNEH = "919000000001@s.whatsapp.net";
 const RAVI = "919000000002@s.whatsapp.net";
 const ANU = "919000000003@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertUser(SNEH, "Snehith");
@@ -47,7 +48,7 @@ assert.throws(() => resolvePerson("Zoya", SNEH, ledger.members(G)), NameResoluti
 ledger.addExpense({
   groupJid: G, payers: [{ userJid: SNEH, paidCents: 120000 }], amountCents: 120000, description: "dinner",
   createdBy: SNEH, split: { participants: [SNEH, RAVI, ANU], mode: "equal" },
-});
+}, BY);
 let bal = ledger.balances(G);
 assert.equal(bal.get(SNEH), 80000);
 assert.equal(bal.get(RAVI), -40000);
@@ -58,14 +59,14 @@ assert.equal([...bal.values()].reduce((a, b) => a + b), 0);
 ledger.addExpense({
   groupJid: G, payers: [{ userJid: RAVI, paidCents: 60000 }], amountCents: 60000, description: "cab",
   createdBy: ANU, split: { participants: [RAVI, ANU], mode: "equal" },
-});
+}, BY);
 bal = ledger.balances(G);
 assert.equal(bal.get(SNEH), 80000);
 assert.equal(bal.get(RAVI), -10000);
 assert.equal(bal.get(ANU), -70000);
 
 // settlement: Anu pays Sneh 700
-ledger.addSettlement({ groupJid: G, fromJid: ANU, toJid: SNEH, amountCents: 70000 });
+ledger.addSettlement({ groupJid: G, fromJid: ANU, toJid: SNEH, amountCents: 70000 }, BY);
 bal = ledger.balances(G);
 assert.equal(bal.get(SNEH), 10000);
 assert.equal(bal.get(ANU), 0);
@@ -75,7 +76,7 @@ const plan = simplifyDebts(bal);
 assert.deepEqual(plan, [{ from: RAVI, to: SNEH, amountCents: 10000 }]);
 
 // undo removes the cab expense
-const undone = ledger.undoLastExpense(G);
+const undone = ledger.undoLastExpense(G, BY);
 assert.equal(undone?.description, "cab");
 bal = ledger.balances(G);
 assert.equal(bal.get(RAVI), -40000 + 0); // back to owing 400 from dinner
@@ -86,7 +87,7 @@ assert.throws(() =>
   ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 1000 }], amountCents: 1000, description: "bad",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "exact", values: [400, 500] },
-  })
+  }, BY)
 );
 
 // --- service layer end-to-end (group message) ---
@@ -263,9 +264,9 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
     description: "four-payer-shrink-test",
     createdBy: SNEH,
     split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
-  });
+  }, BY);
   assert.throws(
-    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }),
+    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }, BY),
     /too small/,
     "shrinking 4000 -> 2 across 4 payers must be rejected, not silently drive a payer's paidCents to zero/negative"
   );
@@ -290,9 +291,9 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
     description: "four-way-split-shrink-test",
     createdBy: SNEH,
     split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
-  });
+  }, BY);
   assert.throws(
-    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }),
+    () => ledger.editEntry("expense", rec.id, G, { amountCents: 2 }, BY),
     /too small/,
     "shrinking 4000 -> 2 across 4 participants must be rejected rather than producing a negative share"
   );
@@ -318,7 +319,7 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
     description: "tiny-expense-test",
     createdBy: SNEH,
     split: { participants: [SNEH, RAVI, ANU, QUAD], mode: "equal" },
-  });
+  }, BY);
   const by = new Map(rec.splits.map((s) => [s.userJid, s.shareCents]));
   assert.equal(by.get(SNEH), 1);
   assert.equal(by.get(RAVI), 1);
@@ -725,7 +726,7 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
         description: "t1-mismatched-sum",
         createdBy: SNEH,
         split,
-      }),
+      }, BY),
     /Payments add up/,
     "addExpense must reject payers whose sum doesn't equal amountCents"
   );
@@ -740,7 +741,7 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
         description: "t1-empty-payers",
         createdBy: SNEH,
         split,
-      }),
+      }, BY),
     /at least one payer/,
     "addExpense must reject an empty payers array"
   );
@@ -755,7 +756,7 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
         description: "t1-zero-payer",
         createdBy: SNEH,
         split,
-      }),
+      }, BY),
     /must have paid something/,
     "addExpense must reject a payer with paidCents <= 0"
   );
@@ -768,10 +769,83 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
         description: "t1-negative-payer",
         createdBy: SNEH,
         split,
-      }),
+      }, BY),
     /must have paid something/,
     "addExpense must reject a payer with negative paidCents"
   );
+}
+
+// ---- activity log: every write records who, how and what ----
+{
+  const A = "7777-8888@g.us";
+  ledger.upsertGroup(A, "Audit");
+  ledger.syncMembers(A, [SNEH, RAVI, ANU]);
+  const by = { jid: RAVI, via: "dm" } as const;
+  const start = ledger.lastActivityId();
+
+  const e = ledger.addExpense({
+    groupJid: A, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000,
+    description: "hotel", createdBy: RAVI, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, by);
+  ledger.editEntry("expense", e.id, A, { amountCents: 54000 }, by);
+  const s = ledger.addSettlement({ groupJid: A, fromJid: RAVI, toJid: SNEH, amountCents: 10000 }, by);
+  ledger.deleteEntry("settlement", s, A, by);
+  ledger.undoLastActivity(A, by); // the settlement is gone, so this undoes e
+  ledger.rotateWebToken(A, by);
+
+  const rows = ledger.activitySince(start, RAVI, "dm");
+  assert.deepEqual(rows.map((r) => r.action), ["add", "edit", "settle", "delete", "undo", "link_rotate"]);
+  assert.ok(rows.every((r) => r.groupJid === A && r.actorJid === RAVI && r.via === "dm"));
+  assert.equal(rows[0].kind, "expense");
+  assert.equal(rows[0].txId, e.id);
+  assert.equal(rows[0].before, undefined);
+  assert.equal((rows[0].after as ExpenseSnap).description, "hotel");
+  // the edit keeps the OLD values
+  assert.equal((rows[1].before as ExpenseSnap).amountCents, 60000);
+  assert.deepEqual((rows[1].before as ExpenseSnap).splits.map((x) => x.shareCents), [30000, 30000]);
+  assert.equal((rows[1].after as ExpenseSnap).amountCents, 54000);
+  assert.equal((rows[2].after as SettlementSnap).amountCents, 10000);
+  assert.equal((rows[3].before as SettlementSnap).fromJid, RAVI);
+  assert.equal(rows[4].txId, e.id);
+  assert.equal((rows[4].before as ExpenseSnap).amountCents, 54000);
+  assert.equal(rows[5].kind, undefined);
+  assert.equal(rows[5].txId, undefined);
+
+  // filtering and ordering
+  assert.equal(ledger.activitySince(start, RAVI, "group").length, 0);
+  assert.equal(ledger.activitySince(start, SNEH, "dm").length, 0);
+  assert.equal(ledger.activityFor(A, 2)[0].action, "link_rotate");
+  assert.equal(ledger.activityFor(A, 2).length, 2);
+  assert.ok(ledger.firstActivityAt());
+
+  // writes that fail or do nothing record nothing
+  const e2 = ledger.addExpense({
+    groupJid: A, payers: [{ userJid: SNEH, paidCents: 5000 }], amountCents: 5000,
+    description: "ice", createdBy: SNEH, split: { participants: [SNEH, ANU], mode: "equal" },
+  }, by);
+  const count = ledger.activitySince(start, RAVI, "dm").length;
+  assert.equal(ledger.deleteEntry("expense", e.id, A, by), false); // already undone
+  assert.equal(ledger.editEntry("expense", e.id, A, { amountCents: 1 }, by), false);
+  assert.throws(() =>
+    ledger.editEntry("expense", e2.id, A, { payers: [{ userJid: SNEH, paidCents: 1 }] }, by)
+  ); // throws INSIDE the transaction
+  assert.throws(() =>
+    ledger.addExpense({
+      groupJid: A, payers: [{ userJid: SNEH, paidCents: 1 }], amountCents: 2,
+      description: "bad", createdBy: SNEH, split: { participants: [SNEH], mode: "equal" },
+    }, by)
+  );
+  assert.equal(ledger.activitySince(start, RAVI, "dm").length, count);
+  assert.equal(ledger.getExpense(e2.id)!.payers[0].paidCents, 5000, "failed edit rolled back");
+
+  // an unreadable snapshot reads back as undefined, never throws
+  db.prepare(
+    `INSERT INTO activity_log (group_jid, actor_jid, via, action, kind, tx_id, before_json)
+     VALUES (?, ?, 'dm', 'edit', 'expense', 999, '{not json')`
+  ).run(A, RAVI);
+  const bad = ledger.activityFor(A, 1)[0];
+  assert.equal(bad.txId, 999);
+  assert.equal(bad.before, undefined);
 }
 
 console.log("✅ all core tests passed");

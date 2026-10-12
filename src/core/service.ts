@@ -1,4 +1,4 @@
-import type { Ledger, SplitSpec, PayerSpec } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec, Actor } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
 
 /** The DM confirmation for a reminder; the transport swaps in the failure line if the post fails. */
@@ -92,6 +92,10 @@ export { fmtMoney } from "./ledger.js";
 export class Service {
   constructor(private ledger: Ledger) {}
 
+  private actor(ctx: ExecContext): Actor {
+    return { jid: ctx.senderJid, via: ctx.isGroup ? "group" : "dm" };
+  }
+
   async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
     const result = await this.run(intent, ctx);
     // Audit trail for every ledger write, on every path — including the handler's
@@ -165,7 +169,7 @@ export class Service {
         case "web_ledger": {
           const group = this.targetGroup(intent.groupName, ctx);
           const token = intent.rotate
-            ? this.ledger.rotateWebToken(group.jid)
+            ? this.ledger.rotateWebToken(group.jid, this.actor(ctx))
             : this.ledger.getOrCreateWebToken(group.jid);
           const url = `${config.webBase}/g/${token}`;
           return {
@@ -357,7 +361,7 @@ export class Service {
         description: intent.description,
         createdBy: ctx.senderJid,
         split: { participants: parts, mode: "exact", values: shares },
-      });
+      }, this.actor(ctx));
       const perLine = rec.splits
         .map((s) => `${this.ledger.displayName(s.userJid)} ${fmtMoney(s.shareCents)}`)
         .join(", ");
@@ -403,7 +407,7 @@ export class Service {
       description: intent.description,
       createdBy: ctx.senderJid,
       split: { participants, mode: intent.splitMode, values },
-    });
+    }, this.actor(ctx));
 
     const per = rec.splits[0]?.shareCents ?? 0;
     const uniform = rec.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
@@ -430,7 +434,7 @@ export class Service {
     const to = this.resolve(intent.to, group.jid, ctx);
     if (from === to) throw new Error("Can't settle with yourself 🙂");
     const amountCents = toCents(intent.amount);
-    const id = this.ledger.addSettlement({ groupJid: group.jid, fromJid: from, toJid: to, amountCents, note: intent.note });
+    const id = this.ledger.addSettlement({ groupJid: group.jid, fromJid: from, toJid: to, amountCents, note: intent.note }, this.actor(ctx));
     return {
       reply:
         `🤝 Settled: ${this.ledger.displayName(from)} paid ${this.ledger.displayName(to)} ${fmtMoney(amountCents)} _(s${id})_` +
@@ -457,7 +461,7 @@ export class Service {
         toJid: t.to,
         amountCents: t.amountCents,
         note: "settle all",
-      });
+      }, this.actor(ctx));
       lines.push(
         `🤝 ${this.ledger.displayName(t.from)} paid ${this.ledger.displayName(t.to)} ${fmtMoney(t.amountCents)} _(s${lastId})_`
       );
@@ -514,7 +518,7 @@ export class Service {
     // "undo" while replying to a specific confirmation targets THAT entry.
     if (ctx.replyRef) return this.deleteEntry(undefined, groupName, ctx);
     const group = this.targetGroup(groupName, ctx);
-    const rec = this.ledger.undoLastActivity(group.jid);
+    const rec = this.ledger.undoLastActivity(group.jid, this.actor(ctx));
     if (!rec) return { reply: "Nothing to undo." };
     const what = rec.kind === "settlement" ? "settlement" : "expense";
     return { reply: `🗑️ Removed last ${what}: ${rec.text} ${fmtMoney(rec.amountCents)}` };
@@ -564,7 +568,7 @@ export class Service {
   private deleteEntry(ref: string | undefined, groupName: string | undefined, ctx: ExecContext): ExecResult {
     const group = this.targetGroup(groupName, ctx);
     const entry = this.resolveEntry(ref, group.jid, ctx);
-    this.ledger.deleteEntry(entry.kind, entry.id, group.jid);
+    this.ledger.deleteEntry(entry.kind, entry.id, group.jid, this.actor(ctx));
     const tag = (entry.kind === "expense" ? "e" : "s") + entry.id;
     return { reply: `🗑️ Removed ${tag}: ${entry.text} ${fmtMoney(entry.amountCents)}` };
   }
@@ -609,7 +613,7 @@ export class Service {
         description: intent.description,
         fromJid,
         toJid,
-      });
+      }, this.actor(ctx));
       const s = this.ledger.getSettlement(entry.id)!;
       return {
         reply: `✏️ Updated ${tag}: ${this.ledger.displayName(s.fromJid)} paid ${this.ledger.displayName(s.toJid)} ${fmtMoney(s.amountCents)}`,
@@ -679,7 +683,7 @@ export class Service {
       description: intent.description,
       payers,
       split,
-    });
+    }, this.actor(ctx));
 
     // Show the resulting split in full: the bot claiming a change it didn't
     // make is exactly what this reply exists to make impossible.

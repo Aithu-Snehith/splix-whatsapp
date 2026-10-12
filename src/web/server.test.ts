@@ -20,6 +20,7 @@ const ledger = new Ledger(db);
 const G = "1111-2222@g.us";
 const SNEH = "919000000001@s.whatsapp.net";
 const RAVI = "919000000002@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertUser(SNEH, "Snehith");
 ledger.upsertUser(RAVI, "Ravi");
@@ -27,7 +28,7 @@ ledger.syncMembers(G, [SNEH, RAVI]);
 ledger.addExpense({
   groupJid: G, payers: [{ userJid: SNEH, paidCents: 120000 }], amountCents: 120000, description: "dinner",
   createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-});
+}, BY);
 const token = ledger.getOrCreateWebToken(G);
 
 startWebServer(ledger);

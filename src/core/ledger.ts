@@ -59,8 +59,90 @@ function computeShares(amountCents: number, split: SplitSpec): number[] {
   }
 }
 
+export interface Actor { jid: string; via: "group" | "dm" }
+export interface ExpenseSnap {
+  description: string; amountCents: number;
+  payers: { jid: string; paidCents: number }[];
+  splits: { jid: string; shareCents: number }[];
+}
+export interface SettlementSnap { fromJid: string; toJid: string; amountCents: number; note?: string }
+export type ActivityAction = "add" | "settle" | "edit" | "delete" | "undo" | "link_rotate";
+export interface ActivityRow {
+  id: number; groupJid: string; actorJid: string; via: "group" | "dm";
+  action: ActivityAction; kind?: "expense" | "settlement"; txId?: number;
+  before?: ExpenseSnap | SettlementSnap; after?: ExpenseSnap | SettlementSnap;
+  at: number; // unix seconds
+}
+
+interface ActivityDbRow {
+  id: number; group_jid: string; actor_jid: string; via: "group" | "dm"; action: ActivityAction;
+  kind: "expense" | "settlement" | null; tx_id: number | null;
+  before_json: string | null; after_json: string | null; at: number;
+}
+
+/** A snapshot that won't parse reads back as undefined — history must never crash a reply. */
+function parseSnap(json: string | null): ExpenseSnap | SettlementSnap | undefined {
+  if (!json) return undefined;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+}
+
+function toActivityRow(r: ActivityDbRow): ActivityRow {
+  return {
+    id: r.id, groupJid: r.group_jid, actorJid: r.actor_jid, via: r.via, action: r.action,
+    kind: r.kind ?? undefined, txId: r.tx_id ?? undefined,
+    before: parseSnap(r.before_json), after: parseSnap(r.after_json), at: r.at,
+  };
+}
+
 export class Ledger {
   constructor(private db: Database.Database) {}
+
+  /** Entry state as plain JSON for the activity log (deleted rows included). */
+  private snapshot(kind: "expense" | "settlement", id: number): ExpenseSnap | SettlementSnap | undefined {
+    if (kind === "expense") {
+      const e = this.db.prepare(`SELECT description, amount_cents AS a FROM expenses WHERE id = ?`).get(id) as
+        | { description: string; a: number }
+        | undefined;
+      if (!e) return undefined;
+      const payers = this.db
+        .prepare(`SELECT user_jid AS jid, paid_cents AS paidCents FROM expense_payers WHERE expense_id = ? ORDER BY rowid`)
+        .all(id) as { jid: string; paidCents: number }[];
+      const splits = this.db
+        .prepare(`SELECT user_jid AS jid, share_cents AS shareCents FROM expense_splits WHERE expense_id = ? ORDER BY rowid`)
+        .all(id) as { jid: string; shareCents: number }[];
+      return { description: e.description, amountCents: e.a, payers, splits };
+    }
+    const s = this.db
+      .prepare(`SELECT from_jid AS fromJid, to_jid AS toJid, amount_cents AS amountCents, note FROM settlements WHERE id = ?`)
+      .get(id) as { fromJid: string; toJid: string; amountCents: number; note: string | null } | undefined;
+    if (!s) return undefined;
+    return { fromJid: s.fromJid, toJid: s.toJid, amountCents: s.amountCents, ...(s.note ? { note: s.note } : {}) };
+  }
+
+  /** Append one activity row. Callers run this inside the write's own transaction. */
+  private record(
+    groupJid: string,
+    by: Actor,
+    action: ActivityAction,
+    entry?: { kind: "expense" | "settlement"; id: number },
+    before?: ExpenseSnap | SettlementSnap,
+    after?: ExpenseSnap | SettlementSnap
+  ) {
+    this.upsertUser(by.jid); // actor_jid is a foreign key
+    this.db
+      .prepare(
+        `INSERT INTO activity_log (group_jid, actor_jid, via, action, kind, tx_id, before_json, after_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        groupJid, by.jid, by.via, action, entry?.kind ?? null, entry?.id ?? null,
+        before ? JSON.stringify(before) : null, after ? JSON.stringify(after) : null
+      );
+  }
 
   upsertUser(jid: string, pushName?: string) {
     this.db
@@ -193,7 +275,7 @@ export class Ledger {
     description: string;
     createdBy: string;
     split: SplitSpec;
-  }): ExpenseRecord {
+  }, by: Actor): ExpenseRecord {
     if (opts.payers.length === 0) throw new Error("An expense needs at least one payer");
     if (opts.payers.some((p) => p.paidCents <= 0)) throw new Error("Every payer must have paid something");
     const paid = opts.payers.reduce((a, p) => a + p.paidCents, 0);
@@ -217,6 +299,7 @@ export class Ledger {
         `INSERT INTO expense_splits (expense_id, user_jid, share_cents) VALUES (?, ?, ?)`
       );
       participants.forEach((p, i) => stmt.run(id, p, shares[i]));
+      this.record(opts.groupJid, by, "add", { kind: "expense", id }, undefined, this.snapshot("expense", id));
       return id;
     });
     const id = tx();
@@ -252,7 +335,7 @@ export class Ledger {
   }
 
   /** Soft-delete the most recent expense in a group. Returns it, or undefined. */
-  undoLastExpense(groupJid: string): ExpenseRecord | undefined {
+  undoLastExpense(groupJid: string, by: Actor): ExpenseRecord | undefined {
     const row = this.db
       .prepare(
         `SELECT id FROM expenses WHERE group_jid = ? AND deleted = 0 ORDER BY id DESC LIMIT 1`
@@ -260,7 +343,11 @@ export class Ledger {
       .get(groupJid) as { id: number } | undefined;
     if (!row) return undefined;
     const rec = this.getExpense(row.id);
-    this.db.prepare(`UPDATE expenses SET deleted = 1 WHERE id = ?`).run(row.id);
+    this.db.transaction(() => {
+      const before = this.snapshot("expense", row.id);
+      this.db.prepare(`UPDATE expenses SET deleted = 1 WHERE id = ?`).run(row.id);
+      this.record(groupJid, by, "undo", { kind: "expense", id: row.id }, before);
+    })();
     return rec;
   }
 
@@ -269,7 +356,8 @@ export class Ledger {
    * newer). Returns a human-readable description of what was removed.
    */
   undoLastActivity(
-    groupJid: string
+    groupJid: string,
+    by: Actor
   ): { kind: "expense" | "settlement"; text: string; amountCents: number } | undefined {
     const exp = this.db
       .prepare(
@@ -287,14 +375,18 @@ export class Ledger {
       const s = this.db
         .prepare(`SELECT from_jid AS f, to_jid AS t, amount_cents AS a FROM settlements WHERE id = ?`)
         .get(set!.id) as { f: string; t: string; a: number };
-      this.db.prepare(`UPDATE settlements SET deleted = 1 WHERE id = ?`).run(set!.id);
+      this.db.transaction(() => {
+        const before = this.snapshot("settlement", set!.id);
+        this.db.prepare(`UPDATE settlements SET deleted = 1 WHERE id = ?`).run(set!.id);
+        this.record(groupJid, by, "undo", { kind: "settlement", id: set!.id }, before);
+      })();
       return {
         kind: "settlement",
         text: `${this.displayName(s.f)} paid ${this.displayName(s.t)}`,
         amountCents: s.a,
       };
     }
-    const rec = this.undoLastExpense(groupJid)!;
+    const rec = this.undoLastExpense(groupJid, by)!;
     return { kind: "expense", text: `*${rec.description}*`, amountCents: rec.amountCents };
   }
 
@@ -304,14 +396,18 @@ export class Ledger {
     toJid: string;
     amountCents: number;
     note?: string;
-  }): number {
-    const res = this.db
-      .prepare(
-        `INSERT INTO settlements (group_jid, from_jid, to_jid, amount_cents, note)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(opts.groupJid, opts.fromJid, opts.toJid, opts.amountCents, opts.note ?? null);
-    return Number(res.lastInsertRowid);
+  }, by: Actor): number {
+    return this.db.transaction(() => {
+      const res = this.db
+        .prepare(
+          `INSERT INTO settlements (group_jid, from_jid, to_jid, amount_cents, note)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(opts.groupJid, opts.fromJid, opts.toJid, opts.amountCents, opts.note ?? null);
+      const id = Number(res.lastInsertRowid);
+      this.record(opts.groupJid, by, "settle", { kind: "settlement", id }, undefined, this.snapshot("settlement", id));
+      return id;
+    })();
   }
 
   getSettlement(
@@ -363,10 +459,14 @@ export class Ledger {
     };
   }
 
-  deleteEntry(kind: "expense" | "settlement", id: number, groupJid: string): boolean {
+  deleteEntry(kind: "expense" | "settlement", id: number, groupJid: string, by: Actor): boolean {
     if (!this.getEntry(kind, id, groupJid)) return false;
     const table = kind === "expense" ? "expenses" : "settlements";
-    this.db.prepare(`UPDATE ${table} SET deleted = 1 WHERE id = ?`).run(id);
+    this.db.transaction(() => {
+      const before = this.snapshot(kind, id);
+      this.db.prepare(`UPDATE ${table} SET deleted = 1 WHERE id = ?`).run(id);
+      this.record(groupJid, by, "delete", { kind, id }, before);
+    })();
     return true;
   }
 
@@ -388,11 +488,13 @@ export class Ledger {
       /** Settlements: who paid / who received. */
       fromJid?: string;
       toJid?: string;
-    }
+    },
+    by: Actor
   ): boolean {
     const entry = this.getEntry(kind, id, groupJid);
     if (!entry) return false;
     const tx = this.db.transaction(() => {
+      const before = this.snapshot(kind, id);
       if (kind === "expense") {
         if (changes.description)
           this.db.prepare(`UPDATE expenses SET description = ? WHERE id = ?`).run(changes.description, id);
@@ -471,6 +573,7 @@ export class Ledger {
         if (changes.toJid)
           this.db.prepare(`UPDATE settlements SET to_jid = ? WHERE id = ?`).run(changes.toJid, id);
       }
+      this.record(groupJid, by, "edit", { kind, id }, before, this.snapshot(kind, id));
     });
     tx();
     return true;
@@ -504,9 +607,13 @@ export class Ledger {
   }
 
   /** Invalidate the old link and mint a new one. */
-  rotateWebToken(groupJid: string): string {
-    this.db.prepare(`DELETE FROM web_tokens WHERE group_jid = ?`).run(groupJid);
-    return this.getOrCreateWebToken(groupJid);
+  rotateWebToken(groupJid: string, by: Actor): string {
+    return this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM web_tokens WHERE group_jid = ?`).run(groupJid);
+      const token = this.getOrCreateWebToken(groupJid);
+      this.record(groupJid, by, "link_rotate");
+      return token;
+    })();
   }
 
   groupByToken(token: string): { jid: string; name: string } | undefined {
@@ -559,6 +666,35 @@ export class Ledger {
 
   settlementPlan(groupJid: string): Transfer[] {
     return simplifyDebts(this.balances(groupJid));
+  }
+
+  /** Highest activity id so far (0 when empty) — a bookmark for activitySince. */
+  lastActivityId(): number {
+    return (this.db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM activity_log`).get() as { m: number }).m;
+  }
+
+  /** One actor's changes after a bookmark, oldest first. */
+  activitySince(afterId: number, actorJid: string, via: "group" | "dm"): ActivityRow[] {
+    return (
+      this.db
+        .prepare(`SELECT * FROM activity_log WHERE id > ? AND actor_jid = ? AND via = ? ORDER BY id`)
+        .all(afterId, actorJid, via) as ActivityDbRow[]
+    ).map(toActivityRow);
+  }
+
+  /** A group's most recent changes, newest first. */
+  activityFor(groupJid: string, limit: number): ActivityRow[] {
+    return (
+      this.db
+        .prepare(`SELECT * FROM activity_log WHERE group_jid = ? ORDER BY id DESC LIMIT ?`)
+        .all(groupJid, limit) as ActivityDbRow[]
+    ).map(toActivityRow);
+  }
+
+  /** When recording began (the first row anywhere) — "history is recorded from …". */
+  firstActivityAt(): number | undefined {
+    const r = this.db.prepare(`SELECT MIN(at) AS at FROM activity_log`).get() as { at: number | null };
+    return r.at ?? undefined;
   }
 
   history(groupJid: string, limit = 10): ExpenseRecord[] {

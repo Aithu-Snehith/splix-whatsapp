@@ -19,6 +19,7 @@ const SNEH = "919000000001@s.whatsapp.net";
 const RAVI = "919000000002@s.whatsapp.net";
 const ANU = "919000000003@s.whatsapp.net";
 const KIRAN = "919000000004@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertGroup(H, "Flat 402");
@@ -84,7 +85,7 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   const e = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 30000 }], amountCents: 30000,
     description: "snacks", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   // SNEH is in two groups and names none; the replied-to entry decides.
   const r = await service.execute(
     { type: "delete_entry" },
@@ -106,7 +107,7 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   const ez = ledger.addExpense({
     groupJid: Z, payers: [{ userJid: RAVI, paidCents: 10000 }], amountCents: 10000,
     description: "secret", createdBy: RAVI, split: { participants: [RAVI, ANU], mode: "equal" },
-  });
+  }, BY);
   const rz = await service.execute(
     { type: "delete_entry" },
     dmCtx(SNEH, { replyRef: { kind: "expense", id: ez.id } })
@@ -125,6 +126,21 @@ const groupCtx = (group: string, sender: string): ExecContext => ({
   assert.ok(r.clarify, r.reply);
   const names = r.clarify!.candidates.map((c) => c.name);
   assert.deepEqual(names, ["Kiran"], `got ${names.join(", ")}`);
+}
+
+// ---- Task 6: the Service records who and from where ----
+{
+  const mark = ledger.lastActivityId();
+  await service.execute(
+    { type: "add_expense", amount: 100, description: "tea", payer: "me", participants: "all", splitMode: "equal", groupName: "Flat" },
+    dmCtx(SNEH)
+  );
+  await service.execute(
+    { type: "add_expense", amount: 100, description: "tea2", payer: "me", participants: "all", splitMode: "equal" },
+    groupCtx(H, KIRAN)
+  );
+  assert.deepEqual(ledger.activitySince(mark, SNEH, "dm").map((r) => r.groupJid), [H]);
+  assert.deepEqual(ledger.activitySince(mark, KIRAN, "group").map((r) => r.groupJid), [H]);
 }
 
 console.log("dm tests passed");

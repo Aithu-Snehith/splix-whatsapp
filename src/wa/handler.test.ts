@@ -22,6 +22,7 @@ const RAVI = "919000000002@s.whatsapp.net";
 const ANU = "919000000003@s.whatsapp.net";
 const KIRAN = "919000000004@s.whatsapp.net";
 const BOT = "919999999999@s.whatsapp.net";
+const BY = { jid: SNEH, via: "group" } as const;
 
 ledger.upsertGroup(G, "Goa Trip");
 ledger.upsertGroup(H, "Flat 402");
@@ -81,7 +82,7 @@ for (const participant of [BOT, undefined]) {
   const e = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000,
     description: "chai", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
-  });
+  }, BY);
   // The handler anchors DM confirmations to the DM chat JID.
   const confirmId = `confirm-${e.id}`;
   ledger.rememberMessageRef(confirmId, SNEH, "expense", e.id);
@@ -105,7 +106,7 @@ for (const participant of [BOT, undefined]) {
   const e = ledger.addExpense({
     groupJid: G, payers: [{ userJid: SNEH, paidCents: 20000 }], amountCents: 20000,
     description: "fries", createdBy: SNEH, split: { participants: [SNEH, ANU], mode: "equal" },
-  });
+  }, BY);
   ledger.rememberMessageRef(`confirm-${e.id}`, SNEH, "expense", e.id);
   const before = ledger.settlementHistory(G, 100).length;
   // SNEH is in two groups; only the replied-to entry says "Goa Trip".
@@ -121,7 +122,7 @@ for (const participant of [BOT, undefined]) {
   ledger.addExpense({
     groupJid: H, payers: [{ userJid: KIRAN, paidCents: 40000 }], amountCents: 40000,
     description: "groceries", createdBy: KIRAN, split: { participants: [SNEH, KIRAN], mode: "equal" },
-  });
+  }, BY);
   sock.failFor.add(H);
   await handler.onMessage(dm(SNEH, "/remind Flat 402"));
   assert.match(lastTo(SNEH), /Couldn't post the reminder in \*Flat 402\*/, lastTo(SNEH));
