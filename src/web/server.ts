@@ -1,32 +1,49 @@
 import { createServer } from "node:http";
-import type { Ledger } from "../core/ledger.js";
+
 import { fmtMoney } from "../core/service.js";
 import { describeActivityWithMeta, fmtDay } from "../core/activity.js";
 import { config } from "../config.js";
+
+import { AttachmentStore } from "../core/attachments.js";
+import type { Ledger, EntryKind, EntryDetail } from "../core/ledger.js";
+
+const SECURITY_HEADERS = {
+  "cache-control": "no-store", // financial data — never cache
+  "referrer-policy": "no-referrer", // don't leak the token via referrer
+  "x-robots-tag": "noindex, nofollow",
+} as const;
 
 /**
  * Read-only web ledger. One page per group behind an unguessable token
  * (capability URL) — holding the link is the credential, mirroring the
  * WhatsApp-group trust boundary. All writes stay in chat.
  */
-export function startWebServer(ledger: Ledger): void {
+export function startWebServer(ledger: Ledger, store = new AttachmentStore(config.attachDir)): void {
   if (!config.webPort) return;
   const server = createServer((req, res) => {
     try {
-      const m = (req.url ?? "").match(/^\/g\/([A-Za-z0-9_-]{16,})\/?$/);
+      const m = (req.url ?? "").match(/^\/g\/([A-Za-z0-9_-]{16,})(?:\/([esa])\/(\d{1,12}))?\/?$/);
       const group = m ? ledger.groupByToken(m[1]) : undefined;
-      if (!group) {
+      const notFound = () => {
         res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
         res.end("Not found");
+      };
+      if (!m || !group) return notFound();
+      const token = m[1];
+      if (!m[2]) return html(res, renderPage(ledger, group, token));
+      const id = Number(m[3]);
+      if (m[2] === "a") {
+        const att = ledger.getAttachment(id);
+        const bytes = att && att.groupJid === group.jid && !att.removed && att.file ? store.read(att.file) : undefined;
+        if (!att || !bytes) return notFound();
+        res.writeHead(200, { ...SECURITY_HEADERS, "content-type": att.mime ?? "application/octet-stream", "x-content-type-options": "nosniff" });
+        res.end(bytes);
         return;
       }
-      res.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store", // financial data — never cache
-        "referrer-policy": "no-referrer", // don't leak the token via referrer
-        "x-robots-tag": "noindex, nofollow",
-      });
-      res.end(renderPage(ledger, group));
+      const kind: EntryKind = m[2] === "e" ? "expense" : "settlement";
+      const entry = ledger.entryDetail(group.jid, kind, id);
+      if (!entry) return notFound();
+      return html(res, renderEntry(ledger, group, token, entry));
     } catch (err) {
       console.error("web ledger error:", err);
       res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
@@ -38,13 +55,18 @@ export function startWebServer(ledger: Ledger): void {
   });
 }
 
+function html(res: import("node:http").ServerResponse, body: string) {
+  res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8" });
+  res.end(body);
+}
+
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Escape first, then turn WhatsApp *bold* into <b> — never the other way round. */
 const waToHtml = (s: string) => esc(s).replace(/\*([^*\n]+)\*/g, "<b>$1</b>");
 
-function renderPage(ledger: Ledger, group: { jid: string; name: string }): string {
+function renderPage(ledger: Ledger, group: { jid: string; name: string }, token: string): string {
   const name = (jid: string) => esc(ledger.displayName(jid));
   const balances = [...ledger.balances(group.jid).entries()].filter(([, v]) => v !== 0);
   balances.sort((a, b) => b[1] - a[1]);
@@ -57,10 +79,12 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
     ...ledger.history(group.jid, 50).map((e) => ({
       at: e.createdAt,
       html: `<span class="ico">💸</span><span class="what"><b>${esc(e.description)}</b> — paid by ${esc(ledger.payerNames(e.payers))} <span class="ref">e${e.id}</span></span><span class="amt">${fmtMoney(e.amountCents)}</span>`,
+      href: `/g/${token}/e/${e.id}`,
     })),
     ...ledger.settlementHistory(group.jid, 50).map((s) => ({
       at: s.createdAt,
       html: `<span class="ico">🤝</span><span class="what">${name(s.fromJid)} paid ${name(s.toJid)} <span class="ref">s${s.id}</span></span><span class="amt">${fmtMoney(s.amountCents)}</span>`,
+      href: `/g/${token}/s/${s.id}`,
     })),
   ]
     .sort((a, b) => b.at - a.at)
@@ -87,7 +111,7 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
     activity.length === 0
       ? `<p class="empty">No activity yet</p>`
       : activity
-          .map((a) => `<div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div>`)
+          .map((a) => `<a class="rowlink" href="${a.href}"><div class="row act"><span class="date">${fmtDate(a.at)}</span>${a.html}</div></a>`)
           .join("");
 
   const changes = ledger.activityFor(group.jid, 50);
@@ -96,18 +120,39 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
     (changes.length === 0
       ? `<p class="empty">No changes recorded yet</p>`
       : changes
-          .map((r) => `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`)
+          .map((r) => {
+            const row = `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`;
+            return r.kind && r.txId !== undefined
+              ? `<a class="rowlink" href="/g/${token}/${r.kind === "expense" ? "e" : "s"}/${r.txId}">${row}</a>`
+              : row;
+          })
           .join("")) + (since ? `<p class="empty">Recorded since ${fmtDay(since)}.</p>` : "");
 
+  return shell(`${esc(group.name)} — Splix`, `<header>
+  <h1>${esc(group.name)} <small>· Splix ledger</small></h1>
+  <div class="total">${fmtMoney(total)} total spend · read-only, live</div>
+</header>
+<section><h2>Balances</h2>${balanceRows}</section>
+${plan.length ? `<section><h2>Simplest way to settle</h2>${planRows}</section>` : ""}
+<section><h2>Activity</h2>${activityRows}</section>
+<section><h2>Changes</h2>${changeRows}</section>
+<footer>Add or fix entries in the WhatsApp group · refs (e5/s3) work in chat</footer>
+`, {
+    title: `📊 ${esc(group.name)} — group ledger`,
+    description: "Live balances, who-pays-who, and every expense. Tap to view.",
+  });
+}
+
+function shell(title: string, body: string, og?: { title: string; description: string }): string {
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta property="og:title" content="📊 ${esc(group.name)} — group ledger">
-<meta property="og:description" content="Live balances, who-pays-who, and every expense. Tap to view.">
+${og ? `<meta property="og:title" content="${og.title}">
+<meta property="og:description" content="${og.description}">
 <meta property="og:site_name" content="Splix">
-<title>${esc(group.name)} — Splix</title>
+` : ""}<title>${title}</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#16202a; --muted:#68737f; --line:#e6e9ed;
           --green:#0f8a4d; --red:#c2382e; --accent:#0b5cad; }
@@ -137,15 +182,69 @@ function renderPage(ledger: Ledger, group: { jid: string; name: string }): strin
   .ref { color:var(--muted); font-size:.75rem }
   .empty { color:var(--muted); padding:6px 0 }
   footer { color:var(--muted); font-size:.8rem; text-align:center; margin:24px 0 8px }
+  a.rowlink { color:inherit; text-decoration:none; display:block }
+  a.rowlink:hover .what { text-decoration:underline }
+  .banner { background:var(--red); color:#fff; border-radius:10px; padding:8px 12px; margin-bottom:16px; font-weight:600 }
+  .photos { display:grid; grid-template-columns:repeat(auto-fill,minmax(96px,1fr)); gap:8px }
+  .photos img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:10px; border:1px solid var(--line) }
+  .caption { color:var(--muted); font-size:.8rem }
+  .back { color:var(--accent); text-decoration:none; font-size:.9rem }
 </style></head><body><div class="wrap">
-<header>
-  <h1>${esc(group.name)} <small>· Splix ledger</small></h1>
-  <div class="total">${fmtMoney(total)} total spend · read-only, live</div>
-</header>
-<section><h2>Balances</h2>${balanceRows}</section>
-${plan.length ? `<section><h2>Simplest way to settle</h2>${planRows}</section>` : ""}
-<section><h2>Activity</h2>${activityRows}</section>
-<section><h2>Changes</h2>${changeRows}</section>
-<footer>Add or fix entries in the WhatsApp group · refs (e5/s3) work in chat</footer>
+${body}
 </div></body></html>`;
 }
+
+function renderEntry(ledger: Ledger, group: { jid: string; name: string }, token: string, entry: EntryDetail): string {
+  const name = (jid: string) => esc(ledger.displayName(jid));
+  const tag = `${entry.kind === "expense" ? "e" : "s"}${entry.id}`;
+  const day = fmtDay(entry.createdAt);
+  const rows = (items: [string, string][]) =>
+    items.map(([l, r]) => `<div class="row"><span>${l}</span><span class="amt">${r}</span></div>`).join("");
+
+  const history = ledger.activityForEntry(group.jid, entry.kind, entry.id);
+  const added = history.find((r) => r.action === "add" || r.action === "settle");
+  const atts = ledger.attachmentsFor(group.jid, entry.kind, entry.id);
+  const notes = atts.filter((a) => a.type === "note");
+  const photos = atts.filter((a) => a.type === "photo");
+
+  let head: string;
+  let sections: string;
+  if (entry.kind === "expense") {
+    const per = entry.splits[0]?.shareCents ?? 0;
+    const equal = entry.splits.length > 1 && entry.splits.every((s) => Math.abs(s.shareCents - per) <= 1);
+    head = `<h1>${esc(entry.description)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`;
+    sections =
+      `<section><h2>Paid by</h2>${rows(entry.payers.map((p) => [name(p.userJid), fmtMoney(p.paidCents)]))}</section>` +
+      `<section><h2>Split</h2>${equal ? `<p class="empty">Split equally between ${entry.splits.length}</p>` : ""}${rows(entry.splits.map((s) => [name(s.userJid), fmtMoney(s.shareCents)]))}</section>`;
+  } else {
+    head = `<h1>${name(entry.fromJid)} <span class="arrow">→</span> ${name(entry.toJid)} <small>· ${tag}</small></h1><div class="total">${fmtMoney(entry.amountCents)} · ${day}</div>`;
+    sections = entry.note ? `<section><h2>Note</h2><p>${esc(entry.note)}</p></section>` : "";
+  }
+
+  const noteRows = notes.length
+    ? `<section><h2>Notes</h2>${notes.map((n) => `<div class="row act"><span class="what">${esc(n.text ?? "")}</span><span class="date">${name(n.addedBy)} · ${fmtDay(n.addedAt)}</span></div>`).join("")}</section>`
+    : "";
+  const photoGrid = photos.length
+    ? `<section><h2>Photos</h2><div class="photos">${photos
+        .map((p) => {
+          const src = `/g/${token}/a/${p.id}`;
+          return `<a href="${src}"><img src="${src}" loading="lazy" alt="${esc(p.text ?? "photo")}"></a>${p.text ? `<div class="caption">${esc(p.text)}</div>` : ""}`;
+        })
+        .join("")}</div></section>`
+    : "";
+  const historyRows = history.length
+    ? `<section><h2>History</h2>${history.map((r) => `<div class="row act"><span class="what">${waToHtml(describeActivityWithMeta(r, (j) => ledger.displayName(j)))}</span></div>`).join("")}</section>`
+    : "";
+  const loggedBy = entry.kind === "expense" ? (added?.actorJid ?? entry.createdBy) : added?.actorJid;
+  const via = added?.via === "dm" ? " (via DM)" : "";
+  const footer = `${loggedBy ? `Logged by ${name(loggedBy)}${via} · ` : ""}fix it in chat: reply to the confirmation or use ${tag}`;
+
+  return shell(
+    `${tag} — ${esc(group.name)}`,
+    `<header><a class="back" href="/g/${token}">← ${esc(group.name)}</a>${head}</header>` +
+      (entry.deleted ? `<div class="banner">Deleted — no longer counted in balances</div>` : "") +
+      sections + noteRows + photoGrid + historyRows +
+      `<footer>${footer}</footer>`
+  );
+}
+
