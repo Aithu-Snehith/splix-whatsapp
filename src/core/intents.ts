@@ -14,6 +14,8 @@ export type Intent =
   | UndoIntent
   | DeleteEntryIntent
   | EditEntryIntent
+  | AddNoteIntent
+  | RemoveAttachmentIntent
   | RemindIntent
   | StatsIntent
   | SetAliasIntent
@@ -22,6 +24,20 @@ export type Intent =
   | OverallIntent
   | HelpIntent
   | NoneIntent;
+
+export interface AddNoteIntent {
+  type: "add_note";
+  /** e42 / s7; omitted when the message replies to the entry's confirmation. */
+  ref?: string;
+  text: string;
+  groupName?: string;
+}
+
+/** Remove one attachment — from a "wrong" reply to its 📎/🗒️ message. */
+export interface RemoveAttachmentIntent {
+  type: "remove_attachment";
+  id: number;
+}
 
 export interface AddExpenseIntent {
   type: "add_expense";

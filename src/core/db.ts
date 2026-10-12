@@ -28,7 +28,7 @@ export function openDb(path: string): Database.Database {
     CREATE TABLE IF NOT EXISTS message_refs (
       msg_id TEXT PRIMARY KEY,          -- WhatsApp id of a bot confirmation message
       group_jid TEXT NOT NULL,
-      kind TEXT NOT NULL,               -- 'expense' | 'settlement'
+      kind TEXT NOT NULL,               -- 'expense' | 'settlement' | 'attachment'
       tx_id INTEGER NOT NULL,
       created_at INTEGER DEFAULT (unixepoch())
     );
@@ -82,7 +82,7 @@ export function openDb(path: string): Database.Database {
       group_jid   TEXT    NOT NULL REFERENCES groups(jid),
       actor_jid   TEXT    NOT NULL REFERENCES users(jid),
       via         TEXT    NOT NULL,          -- 'group' | 'dm'
-      action      TEXT    NOT NULL,          -- add | settle | edit | delete | undo | link_rotate
+      action      TEXT    NOT NULL,          -- add | settle | edit | delete | undo | link_rotate | attach | detach
       kind        TEXT,                      -- 'expense' | 'settlement' | NULL
       tx_id       INTEGER,
       before_json TEXT,                      -- entry snapshot before the change
@@ -90,6 +90,20 @@ export function openDb(path: string): Database.Database {
       at          INTEGER NOT NULL DEFAULT (unixepoch())
     );
     CREATE INDEX IF NOT EXISTS idx_activity_group ON activity_log(group_jid, id);
+    CREATE TABLE IF NOT EXISTS attachments (
+      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_jid TEXT    NOT NULL REFERENCES groups(jid),
+      kind      TEXT    NOT NULL,          -- 'expense' | 'settlement'
+      tx_id     INTEGER NOT NULL,
+      type      TEXT    NOT NULL,          -- 'photo' | 'note'
+      text      TEXT,                      -- note text, or photo caption
+      file      TEXT,                      -- photo file name in the attachments dir
+      mime      TEXT,
+      added_by  TEXT    NOT NULL REFERENCES users(jid),
+      added_at  INTEGER NOT NULL DEFAULT (unixepoch()),
+      removed   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_attachments_entry ON attachments(group_jid, kind, tx_id);
   `);
   migratePayers(db);
   return db;

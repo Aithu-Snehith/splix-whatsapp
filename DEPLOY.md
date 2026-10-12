@@ -66,6 +66,16 @@ That checks out the last commit that actually served traffic, rebuilds, and
 restarts. It leaves you on a **detached HEAD** on purpose — fix `main` on
 GitHub, then run `./deploy.sh` to resume normal service.
 
+> **Rolling code back past entry attachments (feat/details-and-drafts)?** Before
+> a code-only rollback to a commit older than that branch, run:
+>
+> ```bash
+> sqlite3 /opt/splix/data/splix.db "DELETE FROM message_refs WHERE kind='attachment'"
+> ```
+>
+> Older code knows only `expense`/`settlement` refs and treats any other kind as
+> a settlement — a reply to a 📎/🗒️ message would then act on the wrong entry.
+
 > **Historical note.** `deploy.sh` used to be push-based (`rsync --delete` from
 > a laptop). It had no link to git at all, so on 2026-08-10 four days of work
 > was rsynced into production and never committed — GitHub sat stale while real
@@ -156,12 +166,19 @@ Everything that matters is `/opt/splix/data/`.
 > copying `splix.db` while the service is writing can capture a torn snapshot.
 > Use SQLite's backup API, which is safe against a live writer.
 
+Entry photos live in `data/attachments/` (or `SPLIX_ATTACH_DIR`); back them up with the DB.
+They can show card / UPI details, so the app creates the directory `0700` and
+files `0600`. A directory created by an older build keeps its old modes — fix
+it once with `chmod 700 /opt/splix/data/attachments && chmod 600 /opt/splix/data/attachments/*`.
+
 ### Taking a backup
 
 ```bash
 TS=$(date +%Y%m%d-%H%M%S); mkdir -p /root/backups
 sqlite3 /opt/splix/data/splix.db ".backup '/root/backups/splix-$TS.db'"   # consistent
 tar czf /root/backups/splix-auth-$TS.tgz -C /opt/splix/data auth          # session files
+# entry photos — skipped only when there are none yet; a real tar failure still shows
+[ ! -d /opt/splix/data/attachments ] || tar czf /root/backups/splix-attachments-$TS.tgz -C /opt/splix/data attachments
 git -C /opt/splix rev-parse HEAD > /root/backups/splix-commit-$TS.txt     # code to match
 ```
 
@@ -176,6 +193,7 @@ A nightly cron:
 
 ```bash
 0 3 * * * sqlite3 /opt/splix/data/splix.db ".backup '/root/backups/splix-$(date +\%F).db'"
+5 3 * * * [ ! -d /opt/splix/data/attachments ] || tar czf "/root/backups/splix-attachments-$(date +\%F).tgz" -C /opt/splix/data attachments
 ```
 
 ### Restoring — full revert of code *and* data
@@ -194,7 +212,12 @@ rm -f /opt/splix/data/splix.db-wal /opt/splix/data/splix.db-shm
 # 2. WhatsApp session — only if the session itself broke; skip otherwise.
 # rm -rf /opt/splix/data/auth && tar xzf /root/backups/splix-auth-$TS.tgz -C /opt/splix/data
 
-# 3. Code, back to the commit that matches that database's schema.
+# 3. Entry photos, to match the database's attachment rows (skip if the set has none).
+[ ! -f /root/backups/splix-attachments-$TS.tgz ] || {
+  rm -rf /opt/splix/data/attachments &&
+  tar xzf /root/backups/splix-attachments-$TS.tgz -C /opt/splix/data; }
+
+# 4. Code, back to the commit that matches that database's schema.
 cd /opt/splix
 git checkout "$(cat /root/backups/splix-commit-$TS.txt)"
 npm run build
@@ -209,7 +232,7 @@ Then confirm the ledger is intact — balances should read as they did before:
 sqlite3 /opt/splix/data/splix.db "SELECT COUNT(*) FROM expenses;"
 ```
 
-Step 3 leaves a detached HEAD on purpose. Once `main` is healthy again, resume
+Step 4 leaves a detached HEAD on purpose. Once `main` is healthy again, resume
 with `./deploy.sh`.
 
 ## Local development

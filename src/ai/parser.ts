@@ -224,6 +224,8 @@ export interface ParseContext {
   quotedFromBot?: string;
   /** Recent chat transcript block (agent loop only) so follow-ups have context. */
   recentChat?: string;
+  /** Unrecorded drafts + their intents JSON, when the sender is replying to a draft. */
+  pendingDraft?: string;
 }
 
 /** A photo attached to (or quoted by) the message, e.g. a bill/receipt. */

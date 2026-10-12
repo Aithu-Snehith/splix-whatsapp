@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { dirname, join } from "node:path";
 
 export type Provider = "anthropic" | "openai" | "none";
 
@@ -50,6 +51,8 @@ export const config = {
     (provider === "openai" ? "gpt-4.1" : (process.env.SPLIX_MODEL ?? defaultModel[provider])),
   /** Where the SQLite DB lives. */
   dbPath: process.env.SPLIX_DB ?? "./data/splix.db",
+  /** Where attachment photos live. Back this up with the DB (see DEPLOY.md). */
+  attachDir: process.env.SPLIX_ATTACH_DIR ?? join(dirname(process.env.SPLIX_DB ?? "./data/splix.db"), "attachments"),
   /** Where the WhatsApp auth session lives (never commit this). */
   authDir: process.env.SPLIX_AUTH ?? "./data/auth",
   /** Default currency symbol for display. */

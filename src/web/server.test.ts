@@ -31,7 +31,14 @@ ledger.addExpense({
 }, BY);
 const token = ledger.getOrCreateWebToken(G);
 
-startWebServer(ledger);
+const { AttachmentStore } = await import("../core/attachments.js");
+const store = new AttachmentStore(join(mkdtempSync(join(tmpdir(), "splix-web-files-")), "files"));
+const G2 = "5555-6666@g.us";
+ledger.upsertGroup(G2, "Other");
+ledger.syncMembers(G2, [SNEH]);
+const token2 = ledger.getOrCreateWebToken(G2);
+
+startWebServer(ledger, store);
 await new Promise((r) => setTimeout(r, 300));
 
 const base = "http://127.0.0.1:8123";
@@ -79,6 +86,61 @@ assert.ok(html2.includes("<b>&#60;img"), "WhatsApp *bold* becomes <b>, after esc
 // Capability URLs: an unknown or malformed token must reveal nothing.
 assert.equal((await fetch(`${base}/g/notarealtoken0000000000`)).status, 404);
 assert.equal((await fetch(`${base}/`)).status, 404);
+
+// ---- Details pages ----
+{
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 150000 }, { userJid: RAVI, paidCents: 90000 }], amountCents: 240000,
+    description: "hotel <b>", createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "exact", values: [140000, 100000] },
+  }, { jid: SNEH, via: "dm" });
+  ledger.addAttachment({ groupJid: G, kind: "expense", txId: e.id, type: "note", text: "<script>x</script> card" }, BY);
+  const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
+  const file = store.save(JPEG, "jpg");
+  const photo = ledger.addAttachment({ groupJid: G, kind: "expense", txId: e.id, type: "photo", file, mime: "image/jpeg" }, BY);
+
+  // Index links each activity row to its page.
+  const index = await (await fetch(`${base}/g/${token}`)).text();
+  assert.ok(index.includes(`href="/g/${token}/e/${e.id}"`), "activity rows link to details");
+
+  const r = await fetch(`${base}/g/${token}/e/${e.id}`);
+  const page = await r.text();
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.ok(page.includes("hotel &#60;b&#62;"), "description escaped");
+  assert.ok(page.includes("₹2,400"), "amount");
+  assert.ok(page.includes("Snehith") && page.includes("₹1,500") && page.includes("₹900"), "payers with amounts");
+  assert.ok(page.includes("₹1,400") && page.includes("₹1,000"), "shares");
+  assert.ok(page.includes("&#60;script&#62;x&#60;/script&#62; card"), "note escaped");
+  assert.ok(page.includes(`/g/${token}/a/${photo.id}`), "photo linked");
+  assert.ok(page.includes("➕ added"), "history shown");
+  assert.ok(page.includes("Logged by Snehith (via DM)"), "who logged it and how");
+  assert.ok(!page.includes("og:image"), "no og:image");
+
+  const img = await fetch(`${base}/g/${token}/a/${photo.id}`);
+  assert.equal(img.status, 200);
+  assert.equal(img.headers.get("content-type"), "image/jpeg");
+  assert.equal(img.headers.get("cache-control"), "no-store");
+  assert.equal(img.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(img.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(Buffer.from(await img.arrayBuffer()), JPEG);
+
+  // Another group's token reveals nothing.
+  assert.equal((await fetch(`${base}/g/${token2}/e/${e.id}`)).status, 404);
+  assert.equal((await fetch(`${base}/g/${token2}/a/${photo.id}`)).status, 404);
+  assert.equal((await fetch(`${base}/g/${token}/e/999999`)).status, 404);
+
+  // Removed photo → 404; deleted entry still opens, with a banner.
+  ledger.removeAttachment(photo.id, G, BY);
+  assert.equal((await fetch(`${base}/g/${token}/a/${photo.id}`)).status, 404);
+  ledger.deleteEntry("expense", e.id, G, BY);
+  const del = await (await fetch(`${base}/g/${token}/e/${e.id}`)).text();
+  assert.ok(del.includes("Deleted"), "deleted banner");
+
+  // Settlement page.
+  const sid = ledger.addSettlement({ groupJid: G, fromJid: RAVI, toJid: SNEH, amountCents: 50000 }, BY);
+  const sp = await (await fetch(`${base}/g/${token}/s/${sid}`)).text();
+  assert.ok(sp.includes("Ravi") && sp.includes("Snehith") && sp.includes("₹500"));
+}
 
 console.log("✅ all web tests passed");
 process.exit(0);

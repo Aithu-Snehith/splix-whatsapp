@@ -10,6 +10,7 @@ import { openDb } from "../core/db.js";
 import { Ledger } from "../core/ledger.js";
 import { Service, type ExecContext } from "../core/service.js";
 import { runAgent, type AgentDeps } from "./agent.js";
+import { needsDraft } from "../core/draft.js";
 import type { ParseContext } from "./parser.js";
 import type { ChatResult, ProviderAdapter, AgentTurn, ToolDef } from "./provider.js";
 
@@ -127,7 +128,7 @@ const toolTurns = (call: ChatCall) =>
   ];
   for (let i = 0; i < 20; i++) script.push(calls([{ id: `r${i}`, name: "get_stats", input: {} }]));
   const mock = new MockAdapter(script);
-  const res = await runAgent("thrash", promptCtx, execCtx, deps(mock));
+  const res = await runAgent("thrash, add 50 cap-test", promptCtx, execCtx, deps(mock));
   assert.equal(mock.calls.length, 8, "must stop at the iteration cap");
   assert.ok(res?.reply?.includes("✅ *cap-test*"));
   assert.ok(res?.reply?.includes("stop early"));
@@ -217,18 +218,19 @@ const toolTurns = (call: ChatCall) =>
   assert.ok(res?.reply?.includes("All square"));
 }
 
-// ---- 12. suspiciously large amount → needsConfirm, NOTHING written ----
+// ---- 12. suspiciously large amount → draft, NOTHING written ----
 {
   const before = ledger.settlementHistory(G, 100).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "settle", input: { amount: 999199.68, from: "me", to: "Ravi" } }]),
+    end(),
   ]);
   const res = await runAgent("settle the debts shown here", promptCtx, execCtx, deps(mock));
   assert.equal(ledger.settlementHistory(G, 100).length, before, "nothing may be written before confirmation");
-  assert.equal(res?.needsConfirm?.intent.type, "settle");
+  assert.equal(res?.drafts?.[0].intent.type, "settle");
   assert.ok(res?.reply?.includes("unusually large"));
   // the stashed intent, executed after a "yes", records exactly the asked amount
-  const result = await service.execute(res!.needsConfirm!.intent, execCtx);
+  const result = await service.execute(res!.drafts![0].intent, execCtx);
   assert.ok(result.reply?.includes("🤝 Settled"));
   assert.equal(ledger.settlementHistory(G, 100).length, before + 1);
 }
@@ -266,7 +268,7 @@ const toolTurns = (call: ChatCall) =>
   await runAgent("stats twice", promptCtx, execCtx, deps(mock));
 }
 
-// ---- 15. edit_entry above the safety threshold → needsConfirm, entry unchanged ----
+// ---- 15. edit_entry above the safety threshold → draft, entry unchanged ----
 // Regression: the gate used to check only add_expense/settle, so an entry could be
 // added small and then edited to any amount at all. (prod: e16 → ₹50,00,00,000)
 {
@@ -276,14 +278,15 @@ const toolTurns = (call: ChatCall) =>
   }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 500000 } }]),
+    end(),
   ]);
   const res = await runAgent("make it 500000", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "a huge edit must ask before writing");
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry", "a huge edit must ask before writing");
   assert.ok(res?.reply?.includes("unusually large"));
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 10000, "nothing may change before confirmation");
 }
 
-// ---- 16. edit_entry with an amount the user never stated → needsConfirm ----
+// ---- 16. edit_entry with an amount the user never stated → draft ----
 // Regression: "snehith owes full" (no number at all) produced a silent 10x rewrite.
 {
   const rec = ledger.addExpense({
@@ -292,10 +295,11 @@ const toolTurns = (call: ChatCall) =>
   }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900 } }]),
+    end(),
   ]);
   const res = await runAgent("snehith owes full", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "an invented amount must ask first");
-  assert.ok(res?.reply?.includes("didn't mention"), `unexpected question: ${res?.reply}`);
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry", "an invented amount must ask first");
+  assert.ok(res?.reply?.includes(`📝 Check this before I record it:\n✏️ *e${rec.id}*`), `unexpected draft: ${res?.reply}`);
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 5000, "amount must not change");
 }
 
@@ -311,7 +315,7 @@ const toolTurns = (call: ChatCall) =>
     end(),
   ]);
   const res = await runAgent("it was 200 not 2000", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined, "a stated amount must not need confirmation");
+  assert.equal(res?.drafts, undefined, "a stated amount must not need confirmation");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 20000, "the correction must be applied");
   assert.ok(res?.reply?.includes("✏️ Updated"));
 }
@@ -327,7 +331,7 @@ const toolTurns = (call: ChatCall) =>
     end(),
   ]);
   const res = await runAgent("make it 1.2k", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined, "1.2k must license 1200");
+  assert.equal(res?.drafts, undefined, "1.2k must license 1200");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 120000);
 }
 
@@ -345,7 +349,7 @@ const toolTurns = (call: ChatCall) =>
     end(),
   ]);
   const res = await runAgent("snehith owes full, shouldn't be split", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined, "no amount changed, so nothing to confirm");
+  assert.equal(res?.drafts, undefined, "no amount changed, so nothing to confirm");
   const after = ledger.getExpense(rec.id)!;
   assert.equal(after.splits.length, 1, "only Snehith should share it");
   assert.equal(after.splits[0].userJid, SNEH);
@@ -382,7 +386,7 @@ const toolTurns = (call: ChatCall) =>
   ]);
   const res = await runAgent("odyssey tickets 1757, I paid 1087 and ravi paid 670",
     promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined, "1757 is stated, so no confirmation is needed");
+  assert.equal(res?.drafts, undefined, "1757 is stated, so no confirmation is needed");
   const rec = ledger.getExpense(res!.txRef!.id)!;
   assert.equal(rec.payers.length, 2);
   assert.equal(rec.amountCents, 175700);
@@ -404,7 +408,7 @@ const toolTurns = (call: ChatCall) =>
   ]);
   const res = await runAgent("snehith paid 300 and ravi paid 200 for tickets",
     promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined, "no guard should reject the amount-less shape");
+  assert.equal(res?.drafts, undefined, "no guard should reject the amount-less shape");
   assert.ok(res?.txRef, `expected a write, got: ${JSON.stringify(res)}`);
   const rec = ledger.getExpense(res!.txRef!.id)!;
   assert.equal(rec.payers.length, 2);
@@ -420,9 +424,10 @@ const toolTurns = (call: ChatCall) =>
     calls([{ id: "t1", name: "add_expense", input: {
       description: "huge-derived", payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }],
       participants: "all", splitMode: "equal" } }]),
+    end(),
   ]);
   const res = await runAgent("we paid 90000 each", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "add_expense",
+  assert.equal(res?.drafts?.[0].intent.type, "add_expense",
     "a derived total over the ceiling must still ask");
   assert.ok(res?.reply?.includes("unusually large"));
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
@@ -495,11 +500,17 @@ const toolTurns = (call: ChatCall) =>
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 200 }] } }]),
+    (call) => {
+      // The draft gate's dry run refuses payers that don't add up to the
+      // total, so this can't even reach the "yes" stage: the model is told
+      // it failed.
+      assert.equal(toolTurns(call)[0].results[0].isError, true, "the dry run must refuse 400+200 ≠ 800");
+      return end();
+    },
   ]);
   const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
-    "newAmount 800 never appears in the message — must ask even though every payer amount is individually stated");
-  assert.ok(res?.reply?.includes("didn't mention"), `unexpected question: ${res?.reply}`);
+  assert.equal(res?.drafts, undefined,
+    "newAmount 800 never appears in the message and the payers don't add up to it — no draft, no write");
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000, "the entry must be untouched");
 }
@@ -518,9 +529,10 @@ const toolTurns = (call: ChatCall) =>
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+    end(),
   ]);
   const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry", "the exploit must now ask, not write");
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry", "the exploit must now ask, not write");
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000, "e<id> must stay ₹600, not become ₹800");
 }
@@ -529,16 +541,19 @@ const toolTurns = (call: ChatCall) =>
 // ONE payer entry of 400, not two ----
 {
   const rec = ledger.addExpense({
-    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "brake2-occurrence-test",
+    // ₹800, so [400, 400] is a consistent payer set and the dry run drafts it —
+    // the test is about licensing, not the Σpaid = total check.
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 80000 }], amountCents: 80000, description: "brake2-occurrence-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   }, BY);
   const before = ledger.history(G, 200).length;
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+    end(),
   ]);
   const res = await runAgent("actually snehith paid 400", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry",
     "the message states 400 once — it must not license two payer entries of 400");
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
 }
@@ -553,9 +568,10 @@ const toolTurns = (call: ChatCall) =>
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`,
       newPayers: [{ name: "Snehith", amount: 600 }] } }]),
+    end(),
   ]);
   const res = await runAgent("actually snehith paid, not ravi", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry",
     "600 is never stated in the message — must ask even though it happens to match the old total");
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
 }
@@ -572,12 +588,26 @@ const toolTurns = (call: ChatCall) =>
       amount: 100, description: "ceiling-max-test",
       payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }],
       participants: "all", splitMode: "equal" } }]),
+    (call) => {
+      // Payers that contradict the total can't be drafted: the dry run
+      // refuses them, so the model is told the call failed.
+      assert.equal(toolTurns(call)[0].results[0].isError, true, "the dry run must refuse 90000+90000 ≠ 100");
+      return end();
+    },
   ]);
   const res = await runAgent("small stated total but huge payers", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "add_expense",
-    "a small stated amount with huge payer entries must still hit the ceiling");
-  assert.ok(res?.reply?.includes("unusually large"));
+  assert.equal(res?.drafts, undefined);
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
+  // ...and the gate itself still classifies it by the payers' sum, not the stated 100.
+  assert.equal(
+    needsDraft(
+      { type: "add_expense", amount: 100, description: "x", payer: "me", participants: "all", splitMode: "equal",
+        payers: [{ name: "Snehith", amount: 90000 }, { name: "Ravi", amount: 90000 }] },
+      { userText: "100 90000 90000", hasImage: false }
+    ),
+    "large",
+    "a small stated amount with huge payer entries must still hit the ceiling"
+  );
 }
 
 // ---- 30. malformed payers on add_expense must be a hard error, not a
@@ -668,7 +698,7 @@ const toolTurns = (call: ChatCall) =>
     end(),
   ]);
   const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm, undefined,
+  assert.equal(res?.drafts, undefined,
     "an exactly-consistent newAmount (600 = 400+200) must not be re-blocked just because 600 itself isn't restated");
   const after = ledger.getExpense(rec.id)!;
   assert.equal(after.amountCents, 60000);
@@ -696,16 +726,17 @@ const toolTurns = (call: ChatCall) =>
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 800,
       newPayers: [{ name: "Snehith", amount: 400 }, { name: "Ravi", amount: 400 }] } }]),
+    end(),
   ]);
   const res = await runAgent("actually snehith paid 400 and ravi 200", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry",
     "800 = 400+400 arithmetically, but Ravi's 400 can never be individually licensed — must still ask");
   assert.equal(ledger.history(G, 200).length, before, "nothing may be written");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 60000);
 }
 
 // ---- T2: the `payers.length > 1` qualifier in brake 2's arithmetic-equality
-// shortcut (src/ai/tools.ts, licensed check) must still ask when there is
+// shortcut (now `typed()` in src/core/draft.ts, which the draft gate calls) must still ask when there is
 // exactly ONE payer, even though newAmount equals that sole payer's amount
 // and the number is stated only ONCE. With one payer, "the total" and "that
 // payer's amount" are the same figure, so without the qualifier the
@@ -715,18 +746,177 @@ const toolTurns = (call: ChatCall) =>
 // condition turns this red — see final-fix-report.md. ----
 {
   const rec = ledger.addExpense({
-    groupJid: G, payers: [{ userJid: SNEH, paidCents: 90000 }], amountCents: 90000, description: "t2-single-payer-qualifier-test",
+    // ₹500, so the edit to 900 is a real change the dry run can draft (an
+    // edit that changes nothing writes no rows and has nothing to show).
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 50000 }], amountCents: 50000, description: "t2-single-payer-qualifier-test",
     createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
   }, BY);
   const mock = new MockAdapter([
     calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 900,
       newPayers: [{ name: "Snehith", amount: 900 }] } }]),
+    end(),
   ]);
   const res = await runAgent("actually snehith paid 900", promptCtx, execCtx, deps(mock));
-  assert.equal(res?.needsConfirm?.intent.type, "edit_entry",
+  assert.equal(res?.drafts?.[0].intent.type, "edit_entry",
     "a single payer whose amount equals newAmount, stated only once, must still ask — not be double-licensed by one occurrence");
-  assert.equal(ledger.getExpense(rec.id)!.amountCents, 90000, "nothing may change before confirmation");
-  assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 90000);
+  assert.equal(ledger.getExpense(rec.id)!.amountCents, 50000, "nothing may change before confirmation");
+  assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 50000);
+  // The licensing rule itself, independent of the fixture (the original
+  // ₹900 → ₹900 edit is a no-change noop now, so it can't show a draft).
+  assert.equal(
+    needsDraft({ type: "edit_entry", ref: `e${rec.id}`, amount: 900, payers: [{ name: "Snehith", amount: 900 }] },
+      { userText: "actually snehith paid 900", hasImage: false }),
+    "untyped"
+  );
+}
+
+// ---- a gated edit that changes nothing: no "Updated", no txRef, no draft ----
+for (const via of ["image", "confirm"] as const) {
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 70000 }], amountCents: 70000, description: `same-edit-${via}`,
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, BY);
+  const img = { base64: Buffer.from([0xff, 0xd8, 0xff]).toString("base64"), mime: "image/jpeg" };
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 700, ...(via === "confirm" ? { confirm: true } : {}) } }]),
+    (call) => {
+      const r = toolTurns(call)[0].results[0];
+      assert.match(r.content, /Nothing to change/);
+      assert.doesNotMatch(r.content, /"ok":true/);
+      return end();
+    },
+  ]);
+  const res = await runAgent("make it 700", promptCtx, execCtx, deps(mock), via === "image" ? img : undefined);
+  assert.equal(res?.txRefs, undefined, `${via}: a no-change edit has no txRef`);
+  assert.equal(res?.drafts, undefined, `${via}: nothing to draft`);
+  assert.doesNotMatch(res?.reply ?? "", /Updated/);
+}
+
+// ---- a repeated drafted call is refused with its own message ----
+{
+  const dup = { amount: 410, description: "redraft-test", payer: "me", participants: "all", splitMode: "equal", confirm: true };
+  const mock = new MockAdapter([
+    calls([{ id: "a", name: "add_expense", input: dup }]),
+    calls([{ id: "b", name: "add_expense", input: dup }]),
+    (call) => {
+      const second = toolTurns(call)[1].results[0];
+      assert.equal(second.isError, true);
+      assert.equal(second.content, "already drafted this exact call — it's waiting for the user's yes. Don't call it again.");
+      return end();
+    },
+  ]);
+  const res = await runAgent("410 redraft-test", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts?.length, 1, "a repeat must not draft twice");
+}
+
+// ---- adapter failure after a draft but before any write: no "completed" claim ----
+{
+  const mock = new MockAdapter([
+    calls([{ id: "a", name: "add_expense", input: { amount: 420, description: "crash-draft", payer: "me", participants: "all", splitMode: "equal", confirm: true } }]),
+    () => { throw new Error("api down"); },
+  ]);
+  const res = await runAgent("420 crash-draft", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts?.length, 1);
+  assert.ok(res!.reply!.includes("⚠️ Something went wrong partway."));
+  assert.doesNotMatch(res!.reply!, /what I completed/);
+}
+
+// ---- txRefs: every write's entry, in order ----
+{
+  const mock = new MockAdapter([
+    calls([
+      { id: "t1", name: "add_expense", input: { amount: 100, description: "tea", payer: "me", participants: "all", splitMode: "equal" } },
+      { id: "t2", name: "settle", input: { to: "Ravi", amount: 50 } },
+    ]),
+    end(),
+  ]);
+  const res = await runAgent("paid 100 for tea, and I paid Ravi 50", promptCtx, execCtx, deps(mock));
+  assert.deepEqual(res?.txRefs?.map((r) => r.kind), ["expense", "settlement"]);
+}
+
+// ---- drafts: photo floor, flag, typed, many per turn ----
+{
+  const img = { base64: Buffer.from([0xff, 0xd8, 0xff]).toString("base64"), mime: "image/jpeg" };
+  const before = ledger.history(G, 100).length;
+  // photo, no confirm flag → still a draft, nothing written
+  let mock = new MockAdapter([
+    calls([{ id: "p1", name: "add_expense", input: { amount: 2412, description: "bill", payer: "me", participants: "all", splitMode: "equal", breakdown: "₹2,100 + GST" } }]),
+    end("Logged!"),
+  ]);
+  let res = await runAgent("split this", promptCtx, execCtx, deps(mock), img);
+  assert.equal(res?.drafts?.length, 1);
+  assert.equal(ledger.history(G, 100).length, before, "photo expense must not record without yes");
+  assert.match(res!.reply!, /📝 Check this before I record it:\n\*bill\* ₹2,412/);
+  assert.match(res!.reply!, /_₹2,100 \+ GST_/);
+  // the tool result told the model it's not recorded
+  assert.match(toolTurns(mock.calls[1])[0].results[0].content, /NOT recorded/);
+
+  // typed + no flag → records straight away
+  mock = new MockAdapter([
+    calls([{ id: "q1", name: "add_expense", input: { amount: 300, description: "chai", payer: "me", participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  res = await runAgent("paid 300 for chai", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts, undefined);
+  assert.equal(ledger.history(G, 100).length, before + 1);
+
+  // confirm: true → draft even when typed
+  mock = new MockAdapter([
+    calls([{ id: "r1", name: "add_expense", input: { amount: 900, description: "cab", payer: "me", participants: ["me", "Ravi"], splitMode: "shares", values: [2, 1], confirm: true } }]),
+    end(),
+  ]);
+  res = await runAgent("900 cab, I take 2 shares", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts?.length, 1);
+  assert.equal(ledger.history(G, 100).length, before + 1);
+
+  // two drafts + one plain write in one turn: the loop doesn't stop at the first draft
+  mock = new MockAdapter([
+    calls([
+      { id: "s1", name: "add_expense", input: { amount: 450, description: "a", payer: "me", participants: "all", splitMode: "equal", confirm: true } },
+      { id: "s2", name: "add_expense", input: { amount: 120, description: "b", payer: "me", participants: "all", splitMode: "equal" } },
+      { id: "s3", name: "add_expense", input: { amount: 999, description: "c", payer: "me", participants: "all", splitMode: "equal" } },
+    ]),
+    end(),
+  ]);
+  res = await runAgent("450 for a (check it), 120 for b, and c", promptCtx, execCtx, deps(mock));
+  assert.deepEqual(res?.drafts?.map((d) => (d.intent as { description: string }).description), ["a", "c"]);
+  assert.ok(ledger.history(G, 100).some((e) => e.description === "b"), "b recorded immediately");
+  assert.match(res!.reply!, /📝 Check these before I record them:\n1\. \*a\*/);
+  assert.ok(res!.reply!.endsWith("Reply *yes* to record all, *no* to drop, or tell me what to change."));
+
+  // forceDraft (a revision turn) drafts even a plain typed add
+  mock = new MockAdapter([
+    calls([{ id: "f1", name: "add_expense", input: { amount: 300, description: "chai2", payer: "me", participants: "all", splitMode: "equal" } }]),
+    end(),
+  ]);
+  res = await runAgent("make it 300", promptCtx, execCtx, deps(mock), undefined, { forceDraft: true });
+  assert.equal(res?.drafts?.length, 1);
+
+  // the schema exposes `confirm` on add_expense and edit_entry
+  const tools = mock.calls[0].tools;
+  for (const n of ["add_expense", "edit_entry"])
+    assert.ok((tools.find((t) => t.name === n)!.schema as { properties: Record<string, unknown> }).properties.confirm);
+}
+
+// ---- a drafted call repeated WITHOUT confirm must not record (it'd double on "yes") ----
+{
+  const base = { amount: 430, description: "dup-noconfirm", payer: "me", participants: "all", splitMode: "equal" };
+  const before = ledger.history(G, 1000).length;
+  const mock = new MockAdapter([
+    calls([{ id: "n1", name: "add_expense", input: { ...base, confirm: true } }]),
+    calls([{ id: "n2", name: "add_expense", input: base }]),
+    (call) => {
+      second = toolTurns(call).at(-1)!.results[0];
+      return end();
+    },
+  ]);
+  let second: { content: string; isError?: boolean } | undefined;
+  const res = await runAgent("430 for dup-noconfirm split all", promptCtx, execCtx, deps(mock));
+  assert.equal(second?.isError, true);
+  assert.equal(second?.content, "already drafted this exact call — it's waiting for the user's yes. Don't call it again.");
+  assert.equal(res?.drafts?.length, 1, "drafts 1");
+  assert.equal(ledger.history(G, 1000).length, before, "recorded 0");
+  assert.ok(!ledger.history(G, 1000).some((e) => e.description === "dup-noconfirm"));
 }
 
 console.log("✅ all agent tests passed");

@@ -28,7 +28,7 @@ Context:
     ctx.quotedFromBot
       ? `\n- The sender is REPLYING to this earlier message from you (the bot): """${ctx.quotedFromBot}"""\n  Interpret their message in the context of that reply.`
       : ""
-  }${
+  }${ctx.pendingDraft ? `\n- The sender has UNRECORDED draft(s) awaiting their yes:\n"""${ctx.pendingDraft}"""\n  If their message corrects the draft, call the write tool(s) again with the FULL corrected arguments (a new draft will be shown). If it's unrelated, ignore the draft.` : ""}${
     ctx.recentChat
       ? `\n\nRecent conversation (context only — act ONLY on the new message):\n${ctx.recentChat}`
       : ""
@@ -49,6 +49,7 @@ Understanding messages:
 - Amounts: "1.2k" → 1200. Ignore currency symbols. Preserve decimals EXACTLY: "449.99" → 449.99, never round or truncate.
 - Ledger refs: e<id> = expense, s<id> = settlement (shown in confirmations and history). Deleting → delete_entry (ref as given, or a description like "the dinner expense"; omit ref when they replied to the entry's confirmation — including replies like "wrong"/"galat"/"tappu" in ANY language). Correcting → edit_entry. Bare "undo" → undo.
 - edit_entry corrects EVERY part of an entry, not just the amount: who paid (newPayer), who shares it (participants/exclude), how it divides (splitMode/values), the label, the amount. "shouldn't be split" / "X owes the whole thing" → edit_entry with participants = just that one person. "Ravi paid, not me" → newPayer. NEVER encode a correction into the description text — that changes nothing real. If a correction genuinely cannot be expressed with these fields, say so plainly and offer to delete and re-add; never imply you changed something you did not.
+- confirm flag: on add_expense / edit_entry set confirm: true when the entry isn't straightforward — read from a bill photo, a total you calculated (sums, tips, percentages), item-wise or tax/service allocation, an uneven split (exact/shares/percent), several payers, or wording you had to interpret. The user then sees a draft and says yes. Leave it off for plain cases (one payer, equal split, the amount the user typed) — those record instantly. Use it sparingly. Never ask "shall I record this?" in your own words; the flag does it.
 - NEVER state what an entry or a balance currently is from memory or assumption. Call get_balances / get_history first and answer from the result. If a user says the ledger is wrong, check before agreeing or disagreeing — and if they are right, FIX it with edit_entry rather than just acknowledging.
 - A correction that names a number ("it was 200 not 2000", "make it 1.2k") → pass that exact number as newAmount. If the user did NOT state an amount, do NOT invent one — leave newAmount out entirely and change only what they actually asked about.
 - Money questions NEVER get refused: "who owes what" / "hisab" / "how much do I owe" → get_balances (in a DM: get_overall for cross-group). "what did we spend" → get_stats. "show expenses" → get_history. "who's in the group" → get_roster. "who changed/deleted X" / "audit" → get_changes.
@@ -58,6 +59,7 @@ Understanding messages:
 
 Your final reply (WhatsApp message, keep it short):
 - Write-tool confirmations are ALREADY shown to the user. Do NOT restate their amounts, names, or refs — add at most one short closing line, or nothing at all (empty is fine).
+- A tool result saying "drafted" means NOT recorded: never say it was saved or logged. The draft is shown to the user automatically — add nothing about it.
 - For questions, answer from tool data. When a read tool's "display" text is itself the answer the user asked for, output it VERBATIM as your reply.
 - Casual chat / greetings: one short friendly line, no tools.
 - Never invent capabilities: there is no app and no notifications — only these tools inside WhatsApp plus the read-only web ledger. Asked for something that doesn't exist → say so and point to the closest real thing.

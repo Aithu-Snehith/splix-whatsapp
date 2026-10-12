@@ -859,4 +859,55 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(bad.before, undefined);
 }
 
+// ---- attachments ----
+{
+  const e = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 60000 }], amountCents: 60000, description: "att-dinner",
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, BY);
+  const mark = ledger.lastActivityId();
+  const note = ledger.addAttachment({ groupJid: G, kind: "expense", txId: e.id, type: "note", text: "paid by card" }, BY);
+  const photo = ledger.addAttachment({ groupJid: G, kind: "expense", txId: e.id, type: "photo", file: "abc.jpg", mime: "image/jpeg", text: "bill" }, BY);
+  assert.equal(note.type, "note");
+  assert.equal(note.text, "paid by card");
+  assert.equal(photo.file, "abc.jpg");
+  assert.deepEqual(ledger.attachmentsFor(G, "expense", e.id).map((a) => a.id), [note.id, photo.id]);
+  assert.equal(ledger.photoCount(G, "expense", e.id), 1);
+
+  const rows = ledger.activityAfter(mark);
+  assert.deepEqual(rows.map((r) => r.action), ["attach", "attach"]);
+  assert.deepEqual(rows[0].after, { attachmentId: note.id, type: "note", text: "paid by card" });
+  assert.equal(rows[0].kind, "expense");
+  assert.equal(rows[0].txId, e.id);
+
+  // Removing: wrong group refuses; right group soft-removes once and records detach.
+  assert.equal(ledger.removeAttachment(photo.id, "nope@g.us", BY), undefined);
+  const removed = ledger.removeAttachment(photo.id, G, BY);
+  assert.equal(removed?.id, photo.id);
+  assert.equal(ledger.removeAttachment(photo.id, G, BY), undefined, "second remove is a no-op");
+  assert.equal(ledger.getAttachment(photo.id)?.removed, true);
+  assert.equal(ledger.photoCount(G, "expense", e.id), 0);
+  assert.deepEqual(ledger.attachmentsFor(G, "expense", e.id).map((a) => a.id), [note.id]);
+  const detach = ledger.activityAfter(mark).at(-1)!;
+  assert.equal(detach.action, "detach");
+  assert.deepEqual(detach.before, { attachmentId: photo.id, type: "photo", text: "bill" });
+
+  // Message refs carry an attachment kind.
+  ledger.rememberMessageRef("att-msg-1", G, "attachment", note.id);
+  assert.deepEqual(ledger.lookupMessageRef("att-msg-1"), { groupJid: G, kind: "attachment", txId: note.id });
+
+  // Entry detail includes deleted entries and is group-scoped.
+  const d = ledger.entryDetail(G, "expense", e.id);
+  assert.equal(d?.kind, "expense");
+  assert.equal(d?.kind === "expense" && d.createdBy, SNEH);
+  assert.equal(d?.deleted, false);
+  ledger.deleteEntry("expense", e.id, G, BY);
+  assert.equal(ledger.entryDetail(G, "expense", e.id)?.deleted, true);
+  assert.equal(ledger.entryDetail("nope@g.us", "expense", e.id), undefined);
+
+  // Entry history: oldest first, only this entry.
+  const hist = ledger.activityForEntry(G, "expense", e.id);
+  assert.deepEqual(hist.map((r) => r.action), ["add", "attach", "attach", "detach", "delete"]);
+}
+
 console.log("✅ all core tests passed");

@@ -15,7 +15,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "tsx src/core/db.test.ts && tsx src/core/ledger.test.ts && tsx src/core/dm.test.ts && tsx src/core/activity.test.ts && tsx src/ai/agent.test.ts && tsx src/web/server.test.ts && tsx src/wa/handler.test.ts && tsx src/wa/backoff.test.ts",
+    "test": "tsx src/core/db.test.ts && tsx src/core/ledger.test.ts && tsx src/core/dm.test.ts && tsx src/core/activity.test.ts && tsx src/core/attachments.test.ts && tsx src/core/draft.test.ts && tsx src/ai/agent.test.ts && tsx src/web/server.test.ts && tsx src/wa/handler.test.ts && tsx src/wa/backoff.test.ts",
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts"

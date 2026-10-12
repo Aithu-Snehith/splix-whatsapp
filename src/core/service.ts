@@ -1,7 +1,9 @@
-import type { Ledger, SplitSpec, PayerSpec, Actor } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec, Actor, EntryKind, ActivityRow } from "./ledger.js";
+import { ceilingAmount, renderDraftBody, type Draft, type DraftReason } from "./draft.js";
+import { AttachmentStore, sniffImage, MAX_PHOTO_BYTES, MAX_PHOTOS_PER_ENTRY } from "./attachments.js";
 import { fmtMoney } from "./ledger.js";
 
-import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent } from "./intents.js";
+import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent, type AddNoteIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
 import { config } from "../config.js";
@@ -33,6 +35,8 @@ export interface ExecResult {
   clarify?: { ref: string; candidates: Member[] };
   /** Entry this reply confirms — the handler anchors the sent message to it. */
   txRef?: { kind: "expense" | "settlement"; id: number };
+  /** Attachment a 📎/🗒️ reply confirms — the handler anchors the sent message to it. */
+  attachmentId?: number;
   /** The intent failed (reply carries the ⚠️ message). Lets callers distinguish failure from confirmation. */
   error?: boolean;
   /**
@@ -64,6 +68,8 @@ const WRITE_INTENTS = new Set<Intent["type"]>([
   "delete_entry",
   "edit_entry",
   "set_alias",
+  "add_note",
+  "remove_attachment",
 ]);
 
 /**
@@ -82,6 +88,10 @@ function describeWrite(intent: Intent, result: ExecResult): string {
       return `${intent.ref ? ` ${intent.ref}` : ""}${intent.amount ? ` →${fmtMoney(result.amountCents ?? toCents(intent.amount))}` : ""}${intent.description ? ` "${intent.description}"` : ""}`;
     case "delete_entry":
       return intent.ref ? ` ${intent.ref}` : "";
+    case "add_note":
+      return `${intent.ref ? ` ${intent.ref}` : ""} "${intent.text.slice(0, 40)}"`;
+    case "remove_attachment":
+      return ` a${intent.id}`;
     case "set_alias":
       return ` "${intent.alias}"${intent.target ? ` → ${intent.target}` : ""}`;
     default:
@@ -92,14 +102,14 @@ function describeWrite(intent: Intent, result: ExecResult): string {
 export { fmtMoney } from "./ledger.js";
 
 export class Service {
-  constructor(private ledger: Ledger) {}
+  constructor(private ledger: Ledger, private store = new AttachmentStore(config.attachDir)) {}
 
   private actor(ctx: ExecContext): Actor {
     return { jid: ctx.senderJid, via: ctx.isGroup ? "group" : "dm" };
   }
 
   async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
-    const result = await this.run(intent, ctx);
+    const result = this.runSync(intent, ctx);
     // Audit trail for every ledger write, on every path — including the handler's
     // "yes" confirmation, which bypasses the agent loop and so logged nothing at
     // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
@@ -120,7 +130,43 @@ export class Service {
     return result;
   }
 
-  private async run(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
+  /** What `intent` would do, without doing it: the result and the history rows it would record. */
+  preview(intent: Intent, ctx: ExecContext): { result: ExecResult; rows: ActivityRow[] } {
+    // Only pure-DB writes may be dry-run: others (e.g. remove_attachment) touch the disk, which a rollback can't undo.
+    if (intent.type !== "add_expense" && intent.type !== "edit_entry" && intent.type !== "settle")
+      return { result: { reply: "⚠️ Can't preview that.", error: true }, rows: [] };
+    return this.ledger.dryRun(() => {
+      const mark = this.ledger.lastActivityId();
+      const result = this.runSync(intent, ctx);
+      return { result, rows: this.ledger.activityAfter(mark) };
+    });
+  }
+
+  /**
+   * A write rendered as a draft from the dry run — so the draft shows exactly
+   * what "yes" records. A clarify or an error comes back as a plain result
+   * (the clarify is asked first; the draft follows once it's answered).
+   */
+  draft(intent: Intent, ctx: ExecContext, reason: DraftReason): { draft: Draft } | { result: ExecResult } {
+    const { result, rows } = this.preview(intent, ctx);
+    if (result.clarify || result.error || result.noop) return { result };
+    // A "successful" dry run that records nothing (e.g. an edit to values the
+    // entry already has) must not come back as a success: it was rolled back,
+    // and a success would read as a write — confirmation, txRef, photo kept.
+    if (rows.length === 0)
+      return { result: { reply: "Nothing to change — that's already how it is.", error: true, noop: true } };
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    const group = ctx.isGroup ? undefined : this.ledger.groupsOf(ctx.senderJid).find((g) => g.jid === rows[0].groupJid);
+    const ceiling = ceilingAmount(intent);
+    const text = renderDraftBody(rows, nameOf, {
+      breakdown: intent.type === "add_expense" ? intent.breakdown : undefined,
+      groupName: group?.name,
+      warning: reason === "large" && ceiling !== undefined ? `⚠️ ${fmtMoney(toCents(ceiling))} is unusually large.` : undefined,
+    });
+    return { draft: { intent, text } };
+  }
+
+  private runSync(intent: Intent, ctx: ExecContext): ExecResult {
     try {
       switch (intent.type) {
         case "add_expense":
@@ -137,6 +183,10 @@ export class Service {
           return this.changes(intent.limit, intent.groupName, ctx);
         case "undo":
           return this.undo(intent.groupName, ctx);
+        case "add_note":
+          return this.addNote(intent, ctx);
+        case "remove_attachment":
+          return this.removeAttachment(intent.id, ctx);
         case "delete_entry":
           return this.deleteEntry(intent.ref, intent.groupName, ctx);
         case "edit_entry":
@@ -544,6 +594,86 @@ export class Service {
   }
 
   /**
+   * The group an entry-addressed action acts on. In a DM, an explicit ref
+   * like "e42" picks its own group when the sender is a member — so "note
+   * e42: …" works without naming the group.
+   */
+  private groupForEntryAction(ref: string | undefined, groupName: string | undefined, ctx: ExecContext) {
+    if (!ctx.isGroup && !groupName && ref) {
+      const m = ref.trim().toLowerCase().match(/^#?([es])\s?(\d+)$/);
+      if (m) {
+        const g = this.ledger.entryGroup(m[1] === "e" ? "expense" : "settlement", Number(m[2]));
+        const mine = this.ledger.groupsOf(ctx.senderJid).find((x) => x.jid === g);
+        if (mine) return mine;
+      }
+    }
+    return this.targetGroup(groupName, ctx);
+  }
+
+  private tagOf(kind: EntryKind, id: number) {
+    return `${kind === "expense" ? "e" : "s"}${id}`;
+  }
+
+  /** "📌 Goa Trip" second line when acting from a DM. */
+  private dmTail(groupJid: string, ctx: ExecContext) {
+    if (ctx.isGroup) return "";
+    const name = this.ledger.groupsOf(ctx.senderJid).find((g) => g.jid === groupJid)?.name;
+    return name ? `\n📌 ${name}` : "";
+  }
+
+  private addNote(intent: AddNoteIntent, ctx: ExecContext): ExecResult {
+    const text = intent.text.trim().slice(0, 1000);
+    if (!text) throw new Error('What should the note say? e.g. "note e42: paid by card".');
+    const group = this.groupForEntryAction(intent.ref, intent.groupName, ctx);
+    const entry = this.resolveEntry(intent.ref, group.jid, ctx);
+    const att = this.ledger.addAttachment(
+      { groupJid: group.jid, kind: entry.kind, txId: entry.id, type: "note", text }, this.actor(ctx));
+    return { reply: `🗒️ Note added to *${this.tagOf(entry.kind, entry.id)}*.${this.dmTail(group.jid, ctx)}`, attachmentId: att.id };
+  }
+
+  private removeAttachment(id: number, ctx: ExecContext): ExecResult {
+    const att = this.ledger.getAttachment(id);
+    // Only from the chat it belongs to: the group itself, or a DM of a member.
+    const allowed = att && (ctx.isGroup ? att.groupJid === ctx.chatJid : this.ledger.groupsOf(ctx.senderJid).some((g) => g.jid === att.groupJid));
+    if (!att || !allowed) throw new Error("I can't find that attachment.");
+    if (att.removed) return { reply: "⚠️ That's already been removed.", error: true };
+    const removed = this.ledger.removeAttachment(id, att.groupJid, this.actor(ctx));
+    if (!removed) return { reply: "⚠️ That's already been removed.", error: true };
+    if (removed.file) this.store.remove(removed.file); // after the commit: a stray file is harmless, a row without one isn't
+    return { reply: `🗑️ Removed the ${removed.type} from *${this.tagOf(removed.kind, removed.txId)}*.` };
+  }
+
+  /**
+   * Keep a photo on an entry. Write order: file first, then the row; if the
+   * row fails the file is deleted again, so nothing is left half-saved.
+   */
+  attachPhoto(entry: { kind: EntryKind; id: number }, bytes: Buffer, caption: string | undefined, ctx: ExecContext): ExecResult {
+    const groupJid = this.ledger.entryGroup(entry.kind, entry.id);
+    const reachable = groupJid && (ctx.isGroup ? groupJid === ctx.chatJid : this.ledger.groupsOf(ctx.senderJid).some((g) => g.jid === groupJid));
+    if (!groupJid || !reachable) return { reply: "⚠️ I can't find that entry.", error: true };
+    const tag = this.tagOf(entry.kind, entry.id);
+    if (bytes.length > MAX_PHOTO_BYTES) return { reply: "⚠️ That photo is over 5 MB.", error: true };
+    const type = sniffImage(bytes);
+    if (!type) return { reply: "⚠️ I can only keep JPEG, PNG or WebP photos.", error: true };
+    if (this.ledger.photoCount(groupJid, entry.kind, entry.id) >= MAX_PHOTOS_PER_ENTRY)
+      return { reply: `⚠️ *${tag}* already has ${MAX_PHOTOS_PER_ENTRY} photos.`, error: true };
+    let file: string | undefined;
+    try {
+      file = this.store.save(bytes, type.ext);
+      const att = this.ledger.addAttachment({
+        groupJid, kind: entry.kind, txId: entry.id, type: "photo", file, mime: type.mime,
+        text: caption?.trim() ? caption.trim().slice(0, 1000) : undefined,
+      }, this.actor(ctx));
+      console.log(`[write] ${tag} attach_photo a${att.id} by ${this.ledger.displayName(ctx.senderJid)}${ctx.isGroup ? "" : " (via DM)"}`);
+      return { reply: `📎 Photo added to *${tag}*.${this.dmTail(groupJid, ctx)}`, attachmentId: att.id };
+    } catch (err) {
+      console.error("photo attach failed:", err);
+      if (file) this.store.remove(file);
+      return { reply: "⚠️ Couldn't save that photo — try sending it again.", error: true };
+    }
+  }
+
+  /**
    * Resolve which entry the user means: an explicit ref ("e5", "s3", "#5",
    * bare id) > the confirmation they replied to > a description match.
    */
@@ -770,6 +900,8 @@ ${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normall
 • "I paid Ravi 500" _(records a settlement)_
 • "balance" · "history" · "undo" · "total"
 • "changes" — who changed what, and when
+• Tricky ones (bill photos, uneven splits) get a draft first — reply *yes* to record
+• "note e5: paid by card" — or reply to my confirmation with a photo
 • "dashboard" — live web ledger link
 • "call me <name>" to set your name
 
