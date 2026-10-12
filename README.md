@@ -22,6 +22,7 @@ In a **group** — mention the bot, then talk normally:
 - Corrections in place: `make that 1840`, `it was Ravi who paid`, `delete that`
 - Structured commands always work: `/add 500 lunch`, `/paid Ravi 300`, `/balance`
 - **Entry details** — tap any entry on the web ledger for the full split, notes, photos and its change history.
+- **Drafts for tricky expenses** — bill photos, computed totals and uneven splits are shown for a "yes" before anything is recorded.
 
 In a **DM** to the bot:
 

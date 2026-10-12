@@ -900,6 +900,7 @@ ${isGroup ? `*Mention me* (@${config.botName} or reply to me), then talk normall
 • "I paid Ravi 500" _(records a settlement)_
 • "balance" · "history" · "undo" · "total"
 • "changes" — who changed what, and when
+• Tricky ones (bill photos, uneven splits) get a draft first — reply *yes* to record
 • "note e5: paid by card" — or reply to my confirmation with a photo
 • "dashboard" — live web ledger link
 • "call me <name>" to set your name

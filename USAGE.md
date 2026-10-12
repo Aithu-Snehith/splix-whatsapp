@@ -81,6 +81,21 @@ The page also has a **Changes** section showing who changed what (edits, deletes
 - Images only (JPEG/PNG/WebP), up to 5 MB, 10 photos per entry.
 - On the web ledger, tap any entry to see its split, payers, notes, photos and history.
 
+## Drafts: check before it's recorded
+
+When an expense isn't straightforward — read from a bill photo, a total the bot worked out, an item-wise or tax split, an uneven split, several payers, or wording it had to interpret — the bot shows a **draft** first:
+
+    📝 Check this before I record it:
+    *Dinner* ₹2,412 · paid by Ravi
+    Split equally: Ravi, Anu, Sneh (₹804 each)
+    Reply *yes* to record, *no* to drop, or tell me what to change.
+
+- **yes** records exactly what's shown. **no** drops it.
+- Anything else ("Anu wasn't there", "make it 2,000") revises it and shows a new draft.
+- Only the person who sent the message can answer. Drafts expire after 10 minutes.
+- In groups, an un-addressed reply only confirms with yes / yeah / yep / yup / haan / confirm; looser words like "ok" or "sure" count only when replying to the bot or mentioning it (or in a DM).
+- Simple expenses (one payer, equal split, amount you typed) still record instantly.
+
 ## Other things it understands
 
 `history` · `undo` (removes the last expense) · `changes` / `audit` · `total` / `stats` · `help`
