@@ -397,4 +397,130 @@ function photo(gjid: string, from: string, caption: string | undefined, reply?: 
   assert.equal(llm.script.length, 0);
 }
 
+// ---- Drafts on the command path: yes / no / chatter / expiry ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+  const count = () => ledger.history(G, 500).length;
+
+  // big amount → draft, nothing written
+  let n0 = count();
+  await handler.onMessage(group(G, SNEH, "Splix /add 250000 villa")); // groups need addressing
+  assert.match(lastTo(G), /^📝 Check this before I record it:\n⚠️ ₹2,50,000 is unusually large\.\n\*villa\* ₹2,50,000 · paid by Snehith\nSplit: Snehith ₹83,333\.34 · Ravi ₹83,333\.33 · Anu ₹83,333\.33\n/); // 2,50,000 ÷ 3 isn't even → exact shares
+  assert.equal(count(), n0);
+
+  // someone else's "yes" doesn't count; unaddressed chatter from the sender keeps the draft
+  await handler.onMessage(group(G, RAVI, "yes"));
+  assert.equal(count(), n0);
+  await handler.onMessage(group(G, SNEH, "one sec checking"));
+  assert.equal(count(), n0);
+
+  // the sender's yes records exactly the draft, and the confirmation is anchored
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1);
+  const conf = [...sock.sent].reverse().find((s) => s.jid === G && s.text.startsWith("✅"))!;
+  assert.match(conf.text, /\*villa\* — ₹2,50,000/);
+  const vid = Number(conf.text.match(/\(e(\d+)/)![1]);
+  assert.deepEqual(ledger.lookupMessageRef(conf.id), { groupJid: G, kind: "expense", txId: vid });
+
+  // no → dropped
+  n0 = count();
+  await handler.onMessage(group(G, SNEH, "Splix /add 300000 boat"));
+  await handler.onMessage(group(G, SNEH, "no"));
+  assert.equal(lastTo(G), "👍 Dropped — nothing recorded.");
+  assert.equal(count(), n0);
+
+  // expiry: a yes after 10 minutes records nothing
+  const realNow = Date.now;
+  await handler.onMessage(group(G, SNEH, "Splix /add 400000 jet"));
+  Date.now = () => realNow() + 11 * 60 * 1000;
+  try {
+    await handler.onMessage(group(G, SNEH, "yes"));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(count(), n0, "expired draft must not record");
+
+  // from a DM: the draft names the group; yes posts the 📝 note in the group
+  await handler.onMessage(dm(ANU, "/add 150000 tickets"));
+  assert.match(lastTo(ANU), /_for \*Goa Trip\*_/);
+  const n = sock.sent.length;
+  await handler.onMessage(dm(ANU, "yes"));
+  assert.ok(sock.sent.slice(n).some((s) => s.jid === G && s.text.startsWith("📝 *Anu* (via DM):")));
+}
+
+// ---- Drafts from the agent: several at once, revisions, a bill photo ----
+{
+  sock.meta.set(G, { subject: "Goa Trip", participants: [{ id: SNEH }, { id: RAVI }, { id: ANU }, { id: BOT }] });
+  const count = () => ledger.history(G, 1000).length;
+  const add = (id: string, amount: number, description: string, confirm = true) =>
+    ({ id, name: "add_expense", input: { amount, description, payer: "me", participants: "all", splitMode: "equal", ...(confirm ? { confirm: true } : {}) } });
+  const confirmations = (from: number) => sock.sent.slice(from).filter((s) => s.jid === G && s.text.startsWith("✅"));
+
+  // (a) Two drafts in one turn → one "yes" records both, each confirmation anchored to its own entry.
+  let n0 = count();
+  llm.script = [llmCalls([add("d1", 600, "dinner"), add("d2", 300, "cab")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix dinner 600 and cab 300, figure it out"));
+  assert.match(lastTo(G), /^📝 Check these before I record them:\n1\. \*dinner\* ₹600[\s\S]*\n2\. \*cab\* ₹300[\s\S]*Reply \*yes\* to record all/);
+  assert.equal(count(), n0, "drafts must not record");
+  let n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 2);
+  const confs = confirmations(n);
+  assert.equal(confs.length, 2, "one confirmation per draft");
+  assert.match(confs[0].text, /\*dinner\* — ₹600/);
+  assert.match(confs[1].text, /\*cab\* — ₹300/);
+  for (const c of confs) {
+    const id = Number(c.text.match(/\(e(\d+)/)![1]);
+    assert.deepEqual(ledger.lookupMessageRef(c.id), { groupJid: G, kind: "expense", txId: id });
+  }
+  assert.equal(llm.script.length, 0);
+
+  // (b) A correction revises the draft: the model sees it, the new one is forced to a draft and replaces the old.
+  n0 = count();
+  llm.script = [llmCalls([add("r1", 800, "brunch")]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix brunch was 800 I think"));
+  assert.match(lastTo(G), /\*brunch\* ₹800/);
+  llm.seen = [];
+  // 750 is typed and no confirm flag: only forceDraft keeps it a draft.
+  llm.script = [llmCalls([add("r2", 750, "brunch", false)]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix actually make it 750"));
+  assert.equal(llm.seen.length, 2, "the revision reaches the agent (tool call + end)");
+  assert.match(llm.seen[0], /UNRECORDED draft/);
+  assert.match(llm.seen[0], /\*brunch\* ₹800/);
+  assert.match(llm.seen[0], /Intents \(JSON\): \[/);
+  assert.match(lastTo(G), /^📝 Check this before I record it:\n\*brunch\* ₹750/);
+  assert.equal(count(), n0, "a revision is drafted, not recorded");
+  n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1, "only the revised draft records");
+  assert.match(confirmations(n)[0]?.text ?? "", /\*brunch\* — ₹750/);
+
+  // (c) A bill photo's draft: "yes" records it and keeps the message's own photo on it.
+  n0 = count();
+  llm.script = [llmCalls([add("p1", 450, "thali bill", false)]), llmEnd()];
+  await handler.onMessage(photo(G, SNEH, "Splix split this"));
+  assert.match(lastTo(G), /📝 Check this before I record it:\n\*thali bill\* ₹450/);
+  n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  assert.equal(count(), n0 + 1);
+  const thali = Number(confirmations(n)[0].text.match(/\(e(\d+)/)![1]);
+  assert.equal(ledger.photoCount(G, "expense", thali), 1, "the bill photo is kept on the new expense");
+  assert.doesNotMatch(lastTo(G), /photo not saved/);
+
+  // ... and a revised photo draft still carries the photo to "yes".
+  llm.script = [llmCalls([add("p2", 520, "pizza bill", false)]), llmEnd()];
+  await handler.onMessage(photo(G, SNEH, "Splix split this"));
+  const dl = downloads;
+  llm.script = [llmCalls([add("p3", 540, "pizza bill", false)]), llmEnd()];
+  await handler.onMessage(group(G, SNEH, "Splix it was 540 with tip"));
+  assert.equal(downloads, dl, "a text revision downloads nothing");
+  assert.match(lastTo(G), /\*pizza bill\* ₹540/);
+  n = sock.sent.length;
+  await handler.onMessage(group(G, SNEH, "yes"));
+  const pizza = Number(confirmations(n)[0].text.match(/\(e(\d+)/)![1]);
+  assert.equal(ledger.getExpense(pizza)?.amountCents, 54000);
+  assert.equal(ledger.photoCount(G, "expense", pizza), 1, "the revised draft keeps the original photo");
+  assert.equal(llm.script.length, 0);
+}
+
 console.log("handler tests passed");

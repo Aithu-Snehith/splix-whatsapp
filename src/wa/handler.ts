@@ -1,20 +1,22 @@
 import { downloadMediaMessage, type WAMessage, type WASocket, type GroupMetadata } from "@whiskeysockets/baileys";
 import type { ImageInput } from "../ai/parser.js";
 import { Ledger } from "../core/ledger.js";
-import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext } from "../core/service.js";
+import { Service, helpText, reminderPostedLine, reminderFailedLine, type ExecContext, type ExecResult } from "../core/service.js";
 import { groupNotes } from "../core/activity.js";
 import { parseCommand, parseNote } from "../commands.js";
 import { parseWithAI, looksRelevant, aiAvailable } from "../ai/parser.js";
 import { runAgent, type AgentResult } from "../ai/agent.js";
 import { makeAdapter } from "../ai/provider.js";
 import type { Intent } from "../core/intents.js";
+import { needsDraft, draftMessage, type Draft } from "../core/draft.js";
 import { resolvePerson, type Member } from "../core/names.js";
 import { canonicalJid, isGroupJid, bareId } from "./jids.js";
 import { config } from "../config.js";
 
 const META_TTL_MS = 10 * 60 * 1000;
 const CLARIFY_TTL_MS = 5 * 60 * 1000;
-const CONFIRM_TTL_MS = 2 * 60 * 1000;
+/** Drafts awaiting "yes" (spec: 10 minutes). */
+const CONFIRM_TTL_MS = 10 * 60 * 1000;
 /** Conversation ring buffer: how much recent chat the LLM sees. */
 const CHAT_MAX_ENTRIES = 12;
 const CHAT_TTL_MS = 30 * 60 * 1000;
@@ -36,13 +38,23 @@ interface PendingClarify {
   replyRef?: ExecContext["replyRef"];
 }
 
+/** Writes shown as a draft, held until the sender says yes / no / what to change. */
+interface PendingDraft {
+  drafts: Draft[];
+  at: number;
+  /** The entry the original message replied to — "yes" usually quotes nothing. */
+  replyRef?: ExecContext["replyRef"];
+  /** The message's own bill photo, kept on every entry "yes" records. */
+  image?: ImageInput;
+}
+
 export class MessageHandler {
   private service: Service;
   private metaCache = new Map<string, { meta: GroupMetadata; at: number }>();
   /** Unanswered "who did you mean?" questions, keyed by chat|sender. */
   private pendingClarify = new Map<string, PendingClarify>();
-  /** Big-amount writes awaiting an explicit "yes", keyed by chat|sender. */
-  private pendingConfirm = new Map<string, { intent: Intent; at: number; replyRef?: ExecContext["replyRef"] }>();
+  /** Drafted writes awaiting an explicit "yes", keyed by chat|sender. */
+  private pendingConfirm = new Map<string, PendingDraft>();
   /** Recent user/bot exchanges per chat, rendered into the agent's prompt. */
   private recentChat = new Map<string, { who: string; text: string; at: number }[]>();
   /** LLM backend for the agent loop (null when no API key is configured). */
@@ -341,23 +353,15 @@ export class MessageHandler {
       }
     }
 
-    // Is this the yes/no to a pending "big amount — sure?" question?
+    // Is this the answer to a pending draft?
+    let revising: PendingDraft | undefined;
     const confirmPending = this.pendingConfirm.get(pkey);
     if (confirmPending && Date.now() - confirmPending.at > CONFIRM_TTL_MS) this.pendingConfirm.delete(pkey);
     else if (confirmPending) {
       const answer = cleanText.trim().toLowerCase();
       if (/^(yes|yeah|yep|yup|y|ok|okay|haan|ha|confirm|sure|go ahead|do it)[.! ]*$/.test(answer)) {
         this.pendingConfirm.delete(pkey);
-        const result = await this.service.execute(confirmPending.intent, {
-          ...execCtx,
-          replyRef: confirmPending.replyRef,
-        });
-        if (result.reply) {
-          const sent = await this.send(chatJid, result.reply, msg);
-          if (result.txRef && sent?.key?.id) {
-            this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
-          }
-        }
+        await this.recordDrafts(confirmPending, execCtx, chatJid, pkey, msg);
         return;
       }
       if (/^(no|nah|nope|cancel|nahi|drop it)[.! ]*$/.test(answer)) {
@@ -365,8 +369,12 @@ export class MessageHandler {
         await this.send(chatJid, "👍 Dropped — nothing recorded.", msg);
         return;
       }
-      // They moved on to something else — forget the pending write.
-      this.pendingConfirm.delete(pkey);
+      // Group chatter not meant for the bot leaves the draft alone; anything
+      // addressed is a correction — the agent redrafts it below.
+      if (!isGroup || wasAddressed) {
+        this.pendingConfirm.delete(pkey);
+        revising = confirmPending;
+      }
     }
 
     // Mention-only mode (default): in groups, act only when explicitly addressed —
@@ -385,7 +393,7 @@ export class MessageHandler {
 
     // 👀 as soon as we hand the message to the LLM, so the sender knows it was picked up.
     let reacted = false;
-    const parsed = await this.parse(cleanText, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot, recentChat, execCtx }, image, async () => {
+    const parsed = await this.parse(cleanText, { chatJid, isGroup, senderJid, wasAddressed, quotedFromBot, recentChat, execCtx, revising }, image, async () => {
       if (isGroup) {
         reacted = true;
         await this.react(msg, "👀");
@@ -401,7 +409,7 @@ export class MessageHandler {
     // Agent path: the loop already executed everything; just deliver the outcome.
     if ("agent" in parsed) {
       const a = parsed.agent;
-      if (!a || (!a.reply && !a.clarify)) {
+      if (!a || (!a.reply && !a.clarify && !a.drafts?.length)) {
         if (wasAddressed) {
           if (reacted) await this.react(msg, "");
           await this.send(chatJid, `🤷 Not sure what you meant — say "help" to see what I can do.`, msg);
@@ -420,9 +428,13 @@ export class MessageHandler {
           replyRef: execCtx.replyRef,
         });
       }
-      // Stop-gap until drafts get their own store: only the first draft is kept.
+      // Held until "yes". Only this message's own photo is kept — or, for a
+      // revision, the photo the original draft came with.
       if (a.drafts?.length) {
-        this.pendingConfirm.set(pkey, { intent: a.drafts[0].intent, at: Date.now(), replyRef: execCtx.replyRef });
+        this.pendingConfirm.set(pkey, {
+          drafts: a.drafts, at: Date.now(), replyRef: execCtx.replyRef,
+          image: (ownImage ? image : undefined) ?? revising?.image,
+        });
       }
       // The bill photo is kept on every entry it produced; the confirmation is the receipt.
       const photoNote = this.keepPhoto(ownImage ? image : undefined, a.txRefs ?? [], execCtx);
@@ -450,9 +462,37 @@ export class MessageHandler {
       return;
     }
 
+    // Not straightforward → shown as a draft; nothing is written until "yes".
+    const keptImage = ownImage ? image : undefined;
+    const reason = needsDraft(intent, { userText: cleanText, hasImage: !!image });
+    if (reason) {
+      const d = this.service.draft(intent, execCtx, reason);
+      if ("draft" in d) {
+        this.pendingConfirm.set(pkey, { drafts: [d.draft], at: Date.now(), replyRef: execCtx.replyRef, image: keptImage });
+        if (reacted) await this.react(msg, "🤔");
+        await this.send(chatJid, draftMessage([d.draft]), msg);
+        return;
+      }
+      // clarify / error / noop: handled exactly like an executed result
+      return this.finishResult(d.result, intent, execCtx, chatJid, pkey, msg, reacted);
+    }
+
     const result = await this.service.execute(intent, execCtx);
-    const photoNote = result.txRef ? this.keepPhoto(ownImage ? image : undefined, [result.txRef], execCtx) : undefined;
+    const photoNote = result.txRef ? this.keepPhoto(keptImage, [result.txRef], execCtx) : undefined;
     if (photoNote) result.reply = `${result.reply ?? ""}\n${photoNote}`.trim();
+    return this.finishResult(result, intent, execCtx, chatJid, pkey, msg, reacted);
+  }
+
+  /** Deliver a single-intent result: react, stash a clarify, anchor the confirmation. */
+  private async finishResult(
+    result: ExecResult,
+    intent: Intent,
+    execCtx: ExecContext,
+    chatJid: string,
+    pkey: string,
+    msg: WAMessage,
+    reacted: boolean
+  ) {
     if (process.env.SPLIX_DEBUG && result.reply) {
       console.log(`[debug] reply=${JSON.stringify(result.reply.slice(0, 120))}`);
     }
@@ -475,6 +515,24 @@ export class MessageHandler {
     // 🗒️ replies anchor to the note, so "wrong" on them removes only the note.
     if (result.attachmentId && sent?.key?.id)
       this.ledger.rememberMessageRef(sent.key.id, chatJid, "attachment", result.attachmentId);
+  }
+
+  /** "yes": record every pending draft exactly as shown, one confirmation each. */
+  private async recordDrafts(p: PendingDraft, execCtx: ExecContext, chatJid: string, pkey: string, msg: WAMessage) {
+    const ctx = { ...execCtx, replyRef: p.replyRef };
+    for (const d of p.drafts) {
+      const result = await this.service.execute(d.intent, ctx);
+      if (result.clarify) {
+        this.pendingClarify.set(pkey, {
+          intent: d.intent, ref: result.clarify.ref, candidates: result.clarify.candidates, at: Date.now(), replyRef: p.replyRef,
+        });
+      }
+      const photoNote = result.txRef ? this.keepPhoto(p.image, [result.txRef], ctx) : undefined;
+      const text = [result.reply, photoNote].filter(Boolean).join("\n");
+      const sent = text ? await this.send(chatJid, text, msg) : undefined;
+      if (result.txRef && sent?.key?.id) this.ledger.rememberMessageRef(sent.key.id, chatJid, result.txRef.kind, result.txRef.id);
+      if (result.clarify) return; // the rest waits on that answer
+    }
   }
 
   /**
@@ -500,6 +558,8 @@ export class MessageHandler {
       quotedFromBot?: string;
       recentChat?: string;
       execCtx: ExecContext;
+      /** A correction to this pending draft: always the agent, always redrafted. */
+      revising?: PendingDraft;
     },
     image?: ImageInput,
     onLlmStart?: () => Promise<void>
@@ -509,8 +569,9 @@ export class MessageHandler {
       : text.trim();
 
     // Text-only shortcuts don't apply when a photo is attached — the image is
-    // the payload and only the LLM can read it.
-    if (!image) {
+    // the payload and only the LLM can read it. A revision is the same: only
+    // the agent can apply "make it 750" to the pending draft.
+    if (!image && !ctx.revising) {
       // 1. Deterministic commands always win
       const cmd = parseCommand(stripped);
       if (cmd) return { intent: cmd };
@@ -540,6 +601,8 @@ export class MessageHandler {
       // 3. LLM parsing, gated by a cheap relevance filter in groups
       if (ctx.isGroup && !looksRelevant(stripped, ctx.wasAddressed)) return { intent: null };
     }
+    // Without the agent a revision can't be applied; the draft is already dropped.
+    if (ctx.revising && !(config.agentEnabled && this.adapter && aiAvailable())) return { intent: null };
     if (!aiAvailable()) {
       // No API key: only react when clearly addressed
       return {
@@ -574,6 +637,9 @@ export class MessageHandler {
       groupNames: groups.map((g) => g.name),
       wasAddressed: ctx.wasAddressed,
       recentChat: ctx.recentChat,
+      pendingDraft: ctx.revising
+        ? draftMessage(ctx.revising.drafts) + "\nIntents (JSON): " + JSON.stringify(ctx.revising.drafts.map((d) => d.intent))
+        : undefined,
     };
     if (config.agentEnabled && this.adapter) {
       return {
@@ -581,7 +647,7 @@ export class MessageHandler {
           adapter: this.adapter,
           service: this.service,
           ledger: this.ledger,
-        }, image),
+        }, image, ctx.revising ? { forceDraft: true, imageFloor: !!ctx.revising.image } : undefined),
       };
     }
     return { intent: await parseWithAI(stripped, promptCtx, image) };
