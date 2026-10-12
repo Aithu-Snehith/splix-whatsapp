@@ -1,4 +1,5 @@
-import type { Ledger, SplitSpec, PayerSpec, Actor, EntryKind } from "./ledger.js";
+import type { Ledger, SplitSpec, PayerSpec, Actor, EntryKind, ActivityRow } from "./ledger.js";
+import { ceilingAmount, renderDraftBody, type Draft, type DraftReason } from "./draft.js";
 import { AttachmentStore, sniffImage, MAX_PHOTO_BYTES, MAX_PHOTOS_PER_ENTRY } from "./attachments.js";
 import { fmtMoney } from "./ledger.js";
 
@@ -108,7 +109,7 @@ export class Service {
   }
 
   async execute(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
-    const result = await this.run(intent, ctx);
+    const result = this.runSync(intent, ctx);
     // Audit trail for every ledger write, on every path — including the handler's
     // "yes" confirmation, which bypasses the agent loop and so logged nothing at
     // all. Deliberately not behind SPLIX_DEBUG: a silent write is the one event
@@ -129,7 +130,35 @@ export class Service {
     return result;
   }
 
-  private async run(intent: Intent, ctx: ExecContext): Promise<ExecResult> {
+  /** What `intent` would do, without doing it: the result and the history rows it would record. */
+  preview(intent: Intent, ctx: ExecContext): { result: ExecResult; rows: ActivityRow[] } {
+    return this.ledger.dryRun(() => {
+      const mark = this.ledger.lastActivityId();
+      const result = this.runSync(intent, ctx);
+      return { result, rows: this.ledger.activityAfter(mark) };
+    });
+  }
+
+  /**
+   * A write rendered as a draft from the dry run — so the draft shows exactly
+   * what "yes" records. A clarify or an error comes back as a plain result
+   * (the clarify is asked first; the draft follows once it's answered).
+   */
+  draft(intent: Intent, ctx: ExecContext, reason: DraftReason): { draft: Draft } | { result: ExecResult } {
+    const { result, rows } = this.preview(intent, ctx);
+    if (result.clarify || result.error || result.noop || rows.length === 0) return { result };
+    const nameOf = (j: string) => this.ledger.displayName(j);
+    const group = ctx.isGroup ? undefined : this.ledger.groupsOf(ctx.senderJid).find((g) => g.jid === rows[0].groupJid);
+    const ceiling = ceilingAmount(intent);
+    const text = renderDraftBody(rows, nameOf, {
+      breakdown: intent.type === "add_expense" ? intent.breakdown : undefined,
+      groupName: group?.name,
+      warning: reason === "large" && ceiling !== undefined ? `⚠️ ${fmtMoney(toCents(ceiling))} is unusually large.` : undefined,
+    });
+    return { draft: { intent, text } };
+  }
+
+  private runSync(intent: Intent, ctx: ExecContext): ExecResult {
     try {
       switch (intent.type) {
         case "add_expense":

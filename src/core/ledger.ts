@@ -260,7 +260,26 @@ export class Ledger {
     return row?.n ?? null;
   }
 
-  /** Groups a user belongs to (active). */
+  /**
+   * Run `fn` inside a transaction that is always rolled back — the result of
+   * a write without the write. Ids (AUTOINCREMENT) roll back too. `fn` must
+   * be synchronous and must not have effects outside the DB.
+   */
+  dryRun<T>(fn: () => T): T {
+    const ROLLBACK = Symbol("rollback");
+    let out: T | undefined;
+    try {
+      this.db.transaction(() => {
+        out = fn();
+        throw ROLLBACK;
+      })();
+    } catch (e) {
+      if (e !== ROLLBACK) throw e;
+    }
+    return out as T;
+  }
+
+/** Groups a user belongs to (active). */
   groupsOf(userJid: string): { jid: string; name: string }[] {
     return this.db
       .prepare(

@@ -14,6 +14,7 @@ import type { Member } from "../core/names.js";
 import type { ToolDef } from "./provider.js";
 import { fmtMoney } from "../core/service.js";
 import { config } from "../config.js";
+import { statedAmounts, license, payersTotalCents, amountOf } from "../core/draft.js";
 
 const person = (desc: string) => ({ type: "string", description: desc });
 const groupName = {
@@ -256,67 +257,6 @@ const WRITE_TOOLS = new Set([
 const err = (msg: string): ToolOutcome => ({ content: msg, isError: true });
 
 const toCents = (n: number) => Math.round(n * 100);
-
-/**
- * Σ of a multi-payer intent's payer amounts, in cents — summed as integers
- * so this is not the one place in the codebase that adds money as floats.
- * undefined when the intent has no `payers` (or isn't a type that can).
- */
-function payersTotalCents(intent: Intent): number | undefined {
-  if ((intent.type !== "add_expense" && intent.type !== "edit_entry") || !intent.payers?.length) return undefined;
-  return intent.payers.reduce((a, p) => a + toCents(p.amount), 0);
-}
-
-/** The money figure a write carries, if any — what the safety brakes act on. */
-function amountOf(intent: Intent): number | undefined {
-  switch (intent.type) {
-    case "add_expense":
-    case "edit_entry": {
-      // The effective total: what was stated, else what the payers add up to.
-      // Reading intent.amount alone would leave both brakes below silently
-      // skipped whenever the total is derived from `payers`.
-      const derivedCents = payersTotalCents(intent);
-      return intent.amount ?? (derivedCents !== undefined ? derivedCents / 100 : undefined);
-    }
-    case "settle":
-      return intent.amount;
-    default:
-      // settle_all carries no amount by design: its transfers are computed from
-      // the ledger, never supplied by the model, so there is nothing to vet.
-      return undefined;
-  }
-}
-
-/**
- * Every money figure the sender's own message actually states, with Indian
- * shorthand expanded ("1.2k" → 1200, "5cr" → 5,00,00,000), counted by how
- * many times each value appears. Occurrence counts — not mere membership —
- * matter: one stated "400" must license exactly one payer entry of 400, not
- * an unbounded number of them (see `license` below).
- */
-function statedAmounts(text: string): Map<number, number> {
-  const out = new Map<number, number>();
-  const bump = (n: number) => out.set(n, (out.get(n) ?? 0) + 1);
-  for (const m of text.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(cr(?:ore)?s?|lakhs?|lacs?|[klm])?/gi)) {
-    const base = Number(m[1].replace(/,/g, ""));
-    if (!Number.isFinite(base)) continue;
-    bump(base);
-    const suffix = (m[2] ?? "").toLowerCase();
-    if (suffix.startsWith("cr")) bump(base * 1e7);
-    else if (suffix.startsWith("la") || suffix === "l") bump(base * 1e5); // lakh/lac/l
-    else if (suffix === "k") bump(base * 1e3);
-    else if (suffix === "m") bump(base * 1e6);
-  }
-  return out;
-}
-
-/** Consume one occurrence of `n` from `counts` (in place); false if none remain. */
-function license(counts: Map<number, number>, n: number): boolean {
-  const c = counts.get(n) ?? 0;
-  if (c <= 0) return false;
-  counts.set(n, c - 1);
-  return true;
-}
 
 function num(v: unknown): number | undefined {
   const n = Number(v);
