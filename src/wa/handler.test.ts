@@ -137,4 +137,18 @@ for (const participant of [BOT, undefined]) {
   assert.match(after[1]?.text ?? "", /Posted a reminder in \*Flat 402\* ✅/);
 }
 
+// ---- Task 5: a removal re-syncs the roster; a failed fetch changes nothing ----
+{
+  assert.ok(ledger.groupsOf(KIRAN).some((g) => g.jid === H));
+  sock.meta.set(H, { subject: "Flat 402", participants: [{ id: SNEH }, { id: BOT }] });
+  await handler.refreshGroup(H);
+  assert.ok(!ledger.groupsOf(KIRAN).some((g) => g.jid === H), "Kiran should lose access");
+  assert.ok(ledger.groupsOf(SNEH).some((g) => g.jid === H));
+
+  // Bot itself removed → metadata fetch throws → no crash, memberships kept.
+  sock.meta.delete(G);
+  await handler.refreshGroup(G);
+  assert.ok(ledger.groupsOf(RAVI).some((g) => g.jid === G));
+}
+
 console.log("handler tests passed");

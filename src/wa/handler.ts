@@ -98,6 +98,19 @@ export class MessageHandler {
   }
 
   /**
+   * Re-read a group's roster now, so DM access follows membership the moment
+   * someone is removed — not whenever the group next speaks. Never throws:
+   * if the bot itself was removed the fetch fails and memberships stay as-is.
+   */
+  async refreshGroup(jid: string) {
+    try {
+      await this.groupMeta(jid, true);
+    } catch (err) {
+      console.error(`roster refresh failed for ${jid}:`, err);
+    }
+  }
+
+  /**
    * Queue per chat: two quick messages in one group must not interleave
    * (the agent loop reads and writes the ledger mid-flight). Different chats
    * still run concurrently.

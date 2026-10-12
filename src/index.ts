@@ -30,6 +30,7 @@ await startConnection({
 
     sock.ev.on("group-participants.update", async (ev) => {
       handler.invalidateGroup(ev.id);
+      if (ev.action === "remove") await handler.refreshGroup(ev.id);
       const botBare = new Set(
         [sock.user?.id, sock.user?.lid].filter(Boolean).map((j) => bareId(j as string))
       );
