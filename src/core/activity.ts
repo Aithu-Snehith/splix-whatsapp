@@ -35,8 +35,15 @@ function editDetail(b: unknown, a: unknown, nameOf: NameOf): string {
     if (b.description !== a.description) parts.push(`"${b.description}" → "${a.description}"`);
     const payers = (s: ExpenseSnap) => s.payers.map((p) => nameOf(p.jid)).join(" + ");
     if (payers(b) !== payers(a)) parts.push(`paid by ${payers(b)} → ${payers(a)}`);
+    const amountSame = b.amountCents === a.amountCents;
+    const paid = (s: ExpenseSnap) => s.payers.map((p) => `${nameOf(p.jid)} ${fmtMoney(p.paidCents)}`).join(" + ");
+    if (amountSame && payers(b) === payers(a) && paid(b) !== paid(a))
+      parts.push(`paid ${paid(b)} → ${paid(a)}`);
     const who = (s: ExpenseSnap) => s.splits.map((x) => nameOf(x.jid)).sort().join(", ");
     if (who(b) !== who(a)) parts.push(`now split ${who(a)}`);
+    const shares = (s: ExpenseSnap) =>
+      s.splits.map((x) => `${nameOf(x.jid)} ${fmtMoney(x.shareCents)}`).sort().join(", ");
+    if (amountSame && who(b) === who(a) && shares(b) !== shares(a)) parts.push(`shares now ${shares(a)}`);
     return ` · *${a.description}*${parts.length ? " " + parts.join(" · ") : ""}`;
   }
   if (isSettlement(b) && isSettlement(a)) {
@@ -68,6 +75,8 @@ export function describeActivity(row: ActivityRow, nameOf: NameOf): string {
       return withSummary(`↩️ undid ${ref}`, row.before, nameOf);
     case "link_rotate":
       return "🔄 made a new dashboard link";
+    default:
+      return `${(row as ActivityRow).action} ${refOf(row)}`.trim();
   }
 }
 

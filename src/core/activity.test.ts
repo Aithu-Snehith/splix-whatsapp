@@ -43,6 +43,25 @@ assert.equal(
   describeActivity(row({ action: "edit", before: hotel(600000), after: { ...hotel(500000), description: "stay" } }), nameOf),
   '✏️ edited e42 · *stay* ₹6,000 → ₹5,000 · "hotel" → "stay"'
 );
+// shares changed, same people and same total
+const shared = (a: number, b: number): ExpenseSnap => ({
+  ...hotel(600000),
+  splits: [{ jid: "a", shareCents: a }, { jid: "r", shareCents: b }],
+});
+assert.equal(
+  describeActivity(row({ action: "edit", before: { ...hotel(600000), splits: [{ jid: "a", shareCents: 300000 }, { jid: "r", shareCents: 300000 }] }, after: shared(100000, 500000) }), nameOf),
+  "✏️ edited e42 · *hotel* shares now Anu ₹1,000, Ravi ₹5,000"
+);
+// paid amounts changed between the same two payers
+const twoPayers = (r: number, a: number): ExpenseSnap => ({
+  ...hotel(600000),
+  payers: [{ jid: "r", paidCents: r }, { jid: "a", paidCents: a }],
+});
+const paidLine = describeActivity(row({ action: "edit", before: twoPayers(300000, 300000), after: twoPayers(500000, 100000) }), nameOf);
+assert.match(paidLine, /paid Ravi ₹3,000 \+ Anu ₹3,000 → Ravi ₹5,000 \+ Anu ₹1,000/);
+// an unknown action never prints "undefined"
+assert.doesNotMatch(describeActivity(row({ action: "mystery" as never }), nameOf), /undefined/);
+assert.equal(describeActivity(row({ action: "mystery" as never }), nameOf), "mystery e42");
 assert.equal(describeActivity(row({ action: "delete", before: hotel(600000) }), nameOf), "🗑️ deleted e42 · *hotel* ₹6,000");
 assert.equal(describeActivity(row({ action: "undo", before: hotel(600000) }), nameOf), "↩️ undid e42 · *hotel* ₹6,000");
 assert.equal(

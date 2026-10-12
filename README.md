@@ -29,6 +29,7 @@ In a **DM** to the bot:
 - `call Ravi bhai in Goa Trip` — teach a nickname
 - `remind everyone in Flat 402` — posts a dues nudge in that group
 - `call me Sneh` — set your display name
+- changes you make here are announced in that group (📝)
 
 **The bot only speaks when spoken to.** In a group it acts when @mentioned,
 replied to, addressed by name (`Splix, balance`), or given a `/command` —

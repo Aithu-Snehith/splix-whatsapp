@@ -1,15 +1,16 @@
 import type { Ledger, SplitSpec, PayerSpec, Actor } from "./ledger.js";
 import { fmtMoney } from "./ledger.js";
 
-/** The DM confirmation for a reminder; the transport swaps in the failure line if the post fails. */
-export const reminderPostedLine = (groupName: string) => `Posted a reminder in *${groupName}* ✅`;
-export const reminderFailedLine = (groupName: string) =>
-  `⚠️ Couldn't post the reminder in *${groupName}* — am I still in that group?`;
 import { intentGroupName, type Intent, type AddExpenseIntent, type SettleIntent, type EditEntryIntent } from "./intents.js";
 import { resolvePerson, resolveGroup, NameResolutionError, type Member } from "./names.js";
 import { weightedShares } from "./simplify.js";
 import { config } from "../config.js";
 import { describeActivityWithMeta, fmtDay } from "./activity.js";
+
+/** The DM confirmation for a reminder; the transport swaps in the failure line if the post fails. */
+export const reminderPostedLine = (groupName: string) => `Posted a reminder in *${groupName}* ✅`;
+export const reminderFailedLine = (groupName: string) =>
+  `⚠️ Couldn't post the reminder in *${groupName}* — am I still in that group?`;
 
 export interface ExecContext {
   chatJid: string;
@@ -191,9 +192,9 @@ export class Service {
     } catch (err) {
       if (err instanceof NameResolutionError) {
         // Don't dead-end — ask, so the answer can teach us the nickname.
-        // In a DM there's no chat roster; offer people from the sender's groups.
-        // In a DM, offer the target group's people — someone from another
-        // group would make the learned nickname point at a non-member.
+        // In a DM there's no chat roster: offer the target group's people when
+        // it's known, else people from the sender's groups. Within a known target
+        // group, never someone from another group: that would make the learned nickname point at a non-member.
         const scoped = ctx.isGroup ? undefined : this.groupForIntent(intent, ctx);
         const pool = ctx.isGroup
           ? this.ledger.members(ctx.chatJid)
@@ -221,7 +222,6 @@ export class Service {
     }
   }
 
-  /** Resolve which group a DM-issued (or group) intent targets. */
   /** The group an intent would act on, or undefined while that's still open (DM, several groups, none named). */
   groupForIntent(intent: Intent, ctx: ExecContext): { jid: string; name: string } | undefined {
     try {
@@ -231,6 +231,7 @@ export class Service {
     }
   }
 
+  /** Resolve which group a DM-issued (or group) intent targets. */
   targetGroup(groupName: string | undefined, ctx: ExecContext): { jid: string; name: string } {
     if (ctx.isGroup) {
       return { jid: ctx.chatJid, name: "this group" };

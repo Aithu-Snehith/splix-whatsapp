@@ -69,6 +69,7 @@ Use whatever you call people — short forms and nicknames are fine.
 Say `dashboard` (or `web ledger`) — the bot shares a **read-only live web page**
 for the group: balances, settle plan, full activity. Anyone with the link can
 view it; say `new link` to invalidate a leaked link. All edits still happen in chat.
+The page also has a **Changes** section showing who changed what (edits, deletes, DM changes).
 
 ## Other things it understands
 

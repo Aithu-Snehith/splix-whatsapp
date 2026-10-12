@@ -35,7 +35,7 @@ export class MessageHandler {
   /** Unanswered "who did you mean?" questions, keyed by chat|sender. */
   private pendingClarify = new Map<string, PendingClarify>();
   /** Big-amount writes awaiting an explicit "yes", keyed by chat|sender. */
-  private pendingConfirm = new Map<string, { intent: Intent; at: number }>();
+  private pendingConfirm = new Map<string, { intent: Intent; at: number; replyRef?: ExecContext["replyRef"] }>();
   /** Recent user/bot exchanges per chat, rendered into the agent's prompt. */
   private recentChat = new Map<string, { who: string; text: string; at: number }[]>();
   /** LLM backend for the agent loop (null when no API key is configured). */
@@ -143,7 +143,13 @@ export class MessageHandler {
     try {
       await this.handleMessage(msg);
     } finally {
-      if (isDm) await this.mirrorDmChanges(chatJid!, canonicalJid(msg.key.remoteJidAlt, chatJid!), mark);
+      if (isDm) {
+        try {
+          await this.mirrorDmChanges(chatJid!, canonicalJid(msg.key.remoteJidAlt, chatJid!), mark);
+        } catch (err) {
+          console.error("DM change mirroring failed:", err);
+        }
+      }
     }
   }
 
@@ -218,11 +224,6 @@ export class MessageHandler {
     // text so the LLM has the conversational context ("idhi tappu" → about what?),
     // and trace it to the exact ledger entry the replied-to confirmation anchors.
     const isReplyToBot = !!ctxInfo?.participant && bot.has(bareId(ctxInfo.participant));
-    let quotedFromBot = isReplyToBot
-      ? (ctxInfo?.quotedMessage?.conversation ??
-        ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
-        undefined)
-      : undefined;
     // In a DM, any quote is of this 1:1 chat, and message_refs only holds the
     // bot's own confirmations (looked up per chat) — so don't depend on
     // WhatsApp filling contextInfo.participant for DM quotes.
@@ -232,6 +233,13 @@ export class MessageHandler {
             const hit = this.ledger.lookupMessageRef(ctxInfo.stanzaId!);
             return hit && hit.groupJid === chatJid ? { kind: hit.kind, id: hit.txId } : undefined;
           })()
+        : undefined;
+    // A message_refs hit in a DM means the quote was the bot's own confirmation.
+    let quotedFromBot =
+      isReplyToBot || (!isGroup && !!replyRef)
+        ? (ctxInfo?.quotedMessage?.conversation ??
+          ctxInfo?.quotedMessage?.extendedTextMessage?.text ??
+          undefined)
         : undefined;
     if (replyRef && quotedFromBot) {
       quotedFromBot += `\n[this message refers to ledger entry ${replyRef.kind === "expense" ? "e" : "s"}${replyRef.id}]`;
@@ -295,7 +303,10 @@ export class MessageHandler {
       const answer = cleanText.trim().toLowerCase();
       if (/^(yes|yeah|yep|yup|y|ok|okay|haan|ha|confirm|sure|go ahead|do it)[.! ]*$/.test(answer)) {
         this.pendingConfirm.delete(pkey);
-        const result = await this.service.execute(confirmPending.intent, execCtx);
+        const result = await this.service.execute(confirmPending.intent, {
+          ...execCtx,
+          replyRef: confirmPending.replyRef,
+        });
         if (result.reply) {
           const sent = await this.send(chatJid, result.reply, msg);
           if (result.txRef && sent?.key?.id) {
@@ -365,7 +376,7 @@ export class MessageHandler {
         });
       }
       if (a.needsConfirm) {
-        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now() });
+        this.pendingConfirm.set(pkey, { intent: a.needsConfirm.intent, at: Date.now(), replyRef: execCtx.replyRef });
       }
       const sent = await this.deliver(chatJid, a.reply, a.toGroup, msg);
       if (a.txRef && sent?.key?.id) {
@@ -557,7 +568,9 @@ export class MessageHandler {
         await this.send(toGroup.jid, toGroup.text);
       } catch (err) {
         console.error(`post to ${toGroup.jid} failed:`, err);
-        text = text?.replace(reminderPostedLine(toGroup.name), reminderFailedLine(toGroup.name));
+        const posted = reminderPostedLine(toGroup.name);
+        if (text?.includes(posted)) text = text.replace(posted, reminderFailedLine(toGroup.name));
+        else text = `${text ?? ""}${text ? "\n" : ""}${reminderFailedLine(toGroup.name)}`;
       }
     }
     return text ? this.send(chatJid, text, quoted) : undefined;

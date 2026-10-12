@@ -573,7 +573,10 @@ export class Ledger {
         if (changes.toJid)
           this.db.prepare(`UPDATE settlements SET to_jid = ? WHERE id = ?`).run(changes.toJid, id);
       }
-      this.record(groupJid, by, "edit", { kind, id }, before, this.snapshot(kind, id));
+      const after = this.snapshot(kind, id);
+      // An edit that left everything as it was is not a change worth recording.
+      if (JSON.stringify(before) !== JSON.stringify(after))
+        this.record(groupJid, by, "edit", { kind, id }, before, after);
     });
     tx();
     return true;

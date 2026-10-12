@@ -838,6 +838,17 @@ assert.ok(r4.reply?.includes("Goa Trip") || r4.reply?.includes("owes"));
   assert.equal(ledger.activitySince(start, RAVI, "dm").length, count);
   assert.equal(ledger.getExpense(e2.id)!.payers[0].paidCents, 5000, "failed edit rolled back");
 
+  // an edit that changes nothing records nothing; a real one still does
+  const n0 = ledger.activityFor(A, 1000).length;
+  assert.equal(ledger.editEntry("expense", e2.id, A, { amountCents: 5000 }, by), true);
+  const st = ledger.addSettlement({ groupJid: A, fromJid: RAVI, toJid: SNEH, amountCents: 700 }, by);
+  const n1 = ledger.activityFor(A, 1000).length; // includes the settle row
+  assert.equal(ledger.editEntry("settlement", st, A, { amountCents: 700 }, by), true);
+  assert.equal(ledger.activityFor(A, 1000).length, n1, "no-op edits add no rows");
+  assert.equal(n1, n0 + 1);
+  ledger.editEntry("expense", e2.id, A, { amountCents: 6000 }, by);
+  assert.equal(ledger.activityFor(A, 1000).length, n1 + 1);
+
   // an unreadable snapshot reads back as undefined, never throws
   db.prepare(
     `INSERT INTO activity_log (group_jid, actor_jid, via, action, kind, tx_id, before_json)
