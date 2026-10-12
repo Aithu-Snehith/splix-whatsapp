@@ -96,6 +96,14 @@ assert.ok("result" in cl && cl.result.clarify, "unknown person → clarify first
 const er = service.draft(add({ participants: [] }), inG, "flag");
 assert.ok("result" in er && er.result.error);
 
+// an edit that changes nothing writes no rows: a noop, never a "success" for a write that didn't happen
+const same = service.draft({ type: "edit_entry", ref: `e${rec.id}`, amount: 1200 }, inG, "flag");
+assert.ok("result" in same, "nothing to draft");
+assert.equal(same.result.noop, true);
+assert.equal(same.result.error, true);
+assert.equal(same.result.txRef, undefined);
+assert.equal(same.result.reply, "Nothing to change — that's already how it is.");
+
 // message wrapper
 assert.equal(draftMessage([{ intent, text: "A" }]),
   "📝 Check this before I record it:\nA\nReply *yes* to record, *no* to drop, or tell me what to change.");

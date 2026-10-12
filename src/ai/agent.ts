@@ -67,7 +67,7 @@ export async function runAgent(
   let totalOut = 0;
   // Thrash guard: identical calls repeated across iterations get the cached
   // result (reads) or a refusal (writes — repeating one would double-record).
-  const executed = new Map<string, { content: string; isWrite: boolean }>();
+  const executed = new Map<string, { content: string; isWrite: boolean; drafted?: boolean }>();
 
   try {
     for (let iter = 1; iter <= config.agentMaxIter; iter++) {
@@ -118,7 +118,9 @@ export async function runAgent(
         const seen = executed.get(dedupeKey);
         if (seen) {
           results.push(
-            seen.isWrite
+            seen.drafted
+              ? { id: call.id, content: "already drafted this exact call — it's waiting for the user's yes. Don't call it again.", isError: true }
+              : seen.isWrite
               ? { id: call.id, content: "already executed this exact call earlier — NOT repeated (it would double-record). Move on.", isError: true }
               : { id: call.id, content: seen.content + "\n(cached — you already called this with the same input)" }
           );
@@ -146,7 +148,7 @@ export async function runAgent(
         }
         if (outcome.draft) {
           drafts.push(outcome.draft);
-          executed.set(dedupeKey, { content: outcome.content, isWrite: true }); // a repeat must not draft twice
+          executed.set(dedupeKey, { content: outcome.content, isWrite: true, drafted: true }); // a repeat must not draft twice
           results.push({ id: call.id, content: outcome.content });
           continue;
         }
@@ -190,7 +192,10 @@ export async function runAgent(
   } catch (err) {
     console.error("[agent] failed:", err);
     if (confirmations.length === 0 && drafts.length === 0) return null; // handler sends the generic fallback
-    closing = "⚠️ Something went wrong partway — the above is what I completed.";
+    // Only claim completed work when something was actually recorded.
+    closing = confirmations.length
+      ? "⚠️ Something went wrong partway — the above is what I completed."
+      : "⚠️ Something went wrong partway.";
   }
 
   console.log(`[agent] done tokens=${totalIn}/${totalOut} confirmations=${confirmations.length} drafts=${drafts.length}`);

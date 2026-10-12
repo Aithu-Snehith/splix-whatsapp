@@ -149,7 +149,12 @@ export class Service {
    */
   draft(intent: Intent, ctx: ExecContext, reason: DraftReason): { draft: Draft } | { result: ExecResult } {
     const { result, rows } = this.preview(intent, ctx);
-    if (result.clarify || result.error || result.noop || rows.length === 0) return { result };
+    if (result.clarify || result.error || result.noop) return { result };
+    // A "successful" dry run that records nothing (e.g. an edit to values the
+    // entry already has) must not come back as a success: it was rolled back,
+    // and a success would read as a write — confirmation, txRef, photo kept.
+    if (rows.length === 0)
+      return { result: { reply: "Nothing to change — that's already how it is.", error: true, noop: true } };
     const nameOf = (j: string) => this.ledger.displayName(j);
     const group = ctx.isGroup ? undefined : this.ledger.groupsOf(ctx.senderJid).find((g) => g.jid === rows[0].groupJid);
     const ceiling = ceilingAmount(intent);

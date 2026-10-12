@@ -761,6 +761,64 @@ const toolTurns = (call: ChatCall) =>
     "a single payer whose amount equals newAmount, stated only once, must still ask — not be double-licensed by one occurrence");
   assert.equal(ledger.getExpense(rec.id)!.amountCents, 50000, "nothing may change before confirmation");
   assert.equal(ledger.getExpense(rec.id)!.payers[0].paidCents, 50000);
+  // The licensing rule itself, independent of the fixture (the original
+  // ₹900 → ₹900 edit is a no-change noop now, so it can't show a draft).
+  assert.equal(
+    needsDraft({ type: "edit_entry", ref: `e${rec.id}`, amount: 900, payers: [{ name: "Snehith", amount: 900 }] },
+      { userText: "actually snehith paid 900", hasImage: false }),
+    "untyped"
+  );
+}
+
+// ---- a gated edit that changes nothing: no "Updated", no txRef, no draft ----
+for (const via of ["image", "confirm"] as const) {
+  const rec = ledger.addExpense({
+    groupJid: G, payers: [{ userJid: SNEH, paidCents: 70000 }], amountCents: 70000, description: `same-edit-${via}`,
+    createdBy: SNEH, split: { participants: [SNEH, RAVI], mode: "equal" },
+  }, BY);
+  const img = { base64: Buffer.from([0xff, 0xd8, 0xff]).toString("base64"), mime: "image/jpeg" };
+  const mock = new MockAdapter([
+    calls([{ id: "t1", name: "edit_entry", input: { ref: `e${rec.id}`, newAmount: 700, ...(via === "confirm" ? { confirm: true } : {}) } }]),
+    (call) => {
+      const r = toolTurns(call)[0].results[0];
+      assert.match(r.content, /Nothing to change/);
+      assert.doesNotMatch(r.content, /"ok":true/);
+      return end();
+    },
+  ]);
+  const res = await runAgent("make it 700", promptCtx, execCtx, deps(mock), via === "image" ? img : undefined);
+  assert.equal(res?.txRefs, undefined, `${via}: a no-change edit has no txRef`);
+  assert.equal(res?.drafts, undefined, `${via}: nothing to draft`);
+  assert.doesNotMatch(res?.reply ?? "", /Updated/);
+}
+
+// ---- a repeated drafted call is refused with its own message ----
+{
+  const dup = { amount: 410, description: "redraft-test", payer: "me", participants: "all", splitMode: "equal", confirm: true };
+  const mock = new MockAdapter([
+    calls([{ id: "a", name: "add_expense", input: dup }]),
+    calls([{ id: "b", name: "add_expense", input: dup }]),
+    (call) => {
+      const second = toolTurns(call)[1].results[0];
+      assert.equal(second.isError, true);
+      assert.equal(second.content, "already drafted this exact call — it's waiting for the user's yes. Don't call it again.");
+      return end();
+    },
+  ]);
+  const res = await runAgent("410 redraft-test", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts?.length, 1, "a repeat must not draft twice");
+}
+
+// ---- adapter failure after a draft but before any write: no "completed" claim ----
+{
+  const mock = new MockAdapter([
+    calls([{ id: "a", name: "add_expense", input: { amount: 420, description: "crash-draft", payer: "me", participants: "all", splitMode: "equal", confirm: true } }]),
+    () => { throw new Error("api down"); },
+  ]);
+  const res = await runAgent("420 crash-draft", promptCtx, execCtx, deps(mock));
+  assert.equal(res?.drafts?.length, 1);
+  assert.ok(res!.reply!.includes("⚠️ Something went wrong partway."));
+  assert.doesNotMatch(res!.reply!, /what I completed/);
 }
 
 // ---- txRefs: every write's entry, in order ----

@@ -485,8 +485,9 @@ export async function executeTool(
         draft: d.draft,
       };
     }
-    // a clarify or error from the dry run: fall through to the normal
-    // result handling below, which turns them into clarify/err outcomes
+    // Not draftable: a clarify, an error, or a noop (nothing would change).
+    // The dry run was rolled back, so these go through the normal result
+    // handling as clarify / err / plain-content outcomes — never a write.
     return outcomeFor(name, intent, d.result, tctx);
   }
 
