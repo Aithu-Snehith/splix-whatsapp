@@ -1,9 +1,7 @@
 import { createServer } from "node:http";
-
 import { fmtMoney } from "../core/service.js";
 import { describeActivityWithMeta, fmtDay } from "../core/activity.js";
 import { config } from "../config.js";
-
 import { AttachmentStore } from "../core/attachments.js";
 import type { Ledger, EntryKind, EntryDetail } from "../core/ledger.js";
 
