@@ -22,6 +22,11 @@ export class NameResolutionError extends Error {
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+// Matching key for person names. Falls back to the literal name (minus surrounding
+// quotes) when it has no letters or digits — WhatsApp names like "." or "🙂" — which
+// norm() would otherwise erase to "", leaving that member impossible to name.
+const personKey = (s: string) =>
+  norm(s) || s.trim().replace(/^["'`“”‘’]+(.+?)["'`“”‘’]+$/u, "$1").toLowerCase();
 
 export function resolvePerson(
   ref: string,
@@ -42,20 +47,20 @@ export function resolvePerson(
     if (mentioned) return mentioned;
   }
 
-  const nr = norm(r);
+  const nr = personKey(r);
   if (!nr) throw new NameResolutionError(ref, []);
-  const exact = members.filter((m) => norm(m.name) === nr);
+  const exact = members.filter((m) => personKey(m.name) === nr);
   if (exact.length === 1) return exact[0].jid;
   // learned nickname from past conversations
-  const nick = nicknames.find((n) => norm(n.nickname) === nr);
+  const nick = nicknames.find((n) => personKey(n.nickname) === nr);
   if (nick && members.some((m) => m.jid === nick.jid)) return nick.jid;
-  const prefix = members.filter((m) => norm(m.name).startsWith(nr));
+  const prefix = members.filter((m) => personKey(m.name).startsWith(nr));
   if (prefix.length === 1) return prefix[0].jid;
-  const sub = members.filter((m) => norm(m.name).includes(nr));
+  const sub = members.filter((m) => personKey(m.name).includes(nr));
   if (sub.length === 1) return sub[0].jid;
   // first-name style match: any word in the member name
   const word = members.filter((m) =>
-    m.name.toLowerCase().split(/\s+/).some((w) => norm(w) === nr || norm(w).startsWith(nr))
+    m.name.toLowerCase().split(/\s+/).some((w) => personKey(w) === nr || personKey(w).startsWith(nr))
   );
   if (word.length === 1) return word[0].jid;
 

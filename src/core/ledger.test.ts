@@ -42,6 +42,17 @@ assert.equal(resolvePerson("ravi", SNEH, ledger.members(G)), RAVI);
 assert.equal(resolvePerson("An", SNEH, ledger.members(G)), ANU);
 assert.equal(resolvePerson("@919000000002", SNEH, ledger.members(G)), RAVI);
 assert.throws(() => resolvePerson("Zoya", SNEH, ledger.members(G)), NameResolutionError);
+// A WhatsApp name with no letters or digits (".", "🙂") must still resolve to its owner,
+// by exact name or learned nickname, without matching names that merely contain the punctuation.
+{
+  const DOT = "919000000009@s.whatsapp.net";
+  const roster = [...ledger.members(G), { jid: DOT, name: "." }, { jid: "919000000010@s.whatsapp.net", name: "Dr. Rao" }];
+  assert.equal(resolvePerson(".", SNEH, roster), DOT);
+  assert.equal(resolvePerson("“.”", SNEH, roster), DOT, "smart quotes around the name");
+  assert.equal(resolvePerson("🙂", SNEH, [...roster, { jid: "919000000011@s.whatsapp.net", name: "🙂" }]), "919000000011@s.whatsapp.net");
+  assert.equal(resolvePerson("dot", SNEH, roster, [], [{ nickname: "dot", jid: DOT }]), DOT);
+  assert.throws(() => resolvePerson("..", SNEH, roster), NameResolutionError);
+}
 
 // --- expenses & balances ---
 // Sneh pays 1200 dinner, split all 3 → Ravi/Anu owe 400 each
