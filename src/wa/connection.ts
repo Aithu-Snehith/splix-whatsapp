@@ -1,6 +1,8 @@
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestWaWebVersion,
+  type WAVersion,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
@@ -22,6 +24,19 @@ export interface ConnectionCallbacks {
 const EXIT_RETRYABLE = 1;
 const EXIT_TERMINAL = 2;
 
+/**
+ * WhatsApp rejects retired client versions with close code 405 on every
+ * connect — indistinguishable from a dead session in the logs. Baileys'
+ * bundled version goes stale within weeks (it caused a 405 loop on
+ * 2026-12-01 with a healthy session), so ask WhatsApp Web for the current
+ * one each connect. On failure Baileys returns its bundled default.
+ */
+async function waVersion(): Promise<WAVersion> {
+  const { version, isLatest, error } = await fetchLatestWaWebVersion({});
+  if (!isLatest) console.warn("Could not fetch latest WA Web version; using bundled", version, error ?? "");
+  return version;
+}
+
 export async function startConnection(
   cb: ConnectionCallbacks,
   attempt = 0
@@ -31,6 +46,7 @@ export async function startConnection(
 
   const sock = makeWASocket({
     auth: state,
+    version: await waVersion(),
     logger,
     markOnlineOnConnect: false, // don't suppress the owner phone's notifications
     syncFullHistory: false,
