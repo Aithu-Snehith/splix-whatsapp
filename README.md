@@ -56,6 +56,11 @@ A QR code prints in the terminal. On the **bot's phone**: WhatsApp →
 Linked devices → Link a device → scan it. Once you see `✅ Connected`,
 add the bot's number to a group (save it as a contact first) and type `help`.
 
+No way to scan (headless server, phone elsewhere)? Set
+`SPLIX_PAIR_PHONE=<bot's number, e.g. 919876543210>` in `.env` and an
+8-character **pairing code** prints instead: Linked devices → Link a
+device → *Link with phone number instead* → enter it.
+
 Auth is persisted in `./data/auth` — you scan once. The ledger lives in
 `./data/splix.db` (SQLite). Back that file up and you back up everything.
 
@@ -73,6 +78,7 @@ them all. The ones worth knowing:
 | `SPLIX_AGENT` | off | Agentic tool-use loop instead of the single-shot parser |
 | `SPLIX_MAX_AMOUNT` | `100000` | Writes above this require an explicit `yes` |
 | `SPLIX_AUTO_CAPTURE` | off | Watch un-mentioned group messages for expenses |
+| `SPLIX_PAIR_PHONE` | — | Link by pairing code instead of QR |
 | `SPLIX_WEB_PORT` / `SPLIX_WEB_BASE` | `8080` | Read-only web ledger (`0` disables) |
 
 ## Running it 24/7
@@ -105,7 +111,7 @@ src/
   index.ts            boot + event wiring
   config.ts           env config
   commands.ts         deterministic /command parser (no-LLM fallback)
-  wa/connection.ts    Baileys socket, QR login, auto-reconnect
+  wa/connection.ts    Baileys socket, QR / pairing-code login, auto-reconnect
   wa/handler.ts       routing: group vs DM, activation rules, roster sync
   wa/jids.ts          LID/PN jid canonicalization
   ai/provider.ts      provider-neutral adapter (Anthropic / OpenAI / mock)

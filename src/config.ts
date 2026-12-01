@@ -55,6 +55,12 @@ export const config = {
   attachDir: process.env.SPLIX_ATTACH_DIR ?? join(dirname(process.env.SPLIX_DB ?? "./data/splix.db"), "attachments"),
   /** Where the WhatsApp auth session lives (never commit this). */
   authDir: process.env.SPLIX_AUTH ?? "./data/auth",
+  /**
+   * The bot's own number, digits only with country code (e.g. 919876543210).
+   * When set, linking prints a pairing code instead of a QR. Only used while
+   * the session isn't linked yet.
+   */
+  pairPhone: (process.env.SPLIX_PAIR_PHONE ?? "").replace(/\D/g, ""),
   /** Default currency symbol for display. */
   currency: process.env.SPLIX_CURRENCY ?? "₹",
   /** Bot display name, used in help text and to detect being addressed by name. */

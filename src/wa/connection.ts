@@ -64,9 +64,27 @@ export async function startConnection(
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", (update) => {
+  let pairingRequested = false;
+  sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
-    if (qr) {
+    // A qr event means WhatsApp is ready to link a new device. With a phone
+    // number configured, link by 8-character code instead of QR (once per
+    // socket — the qr event repeats as each QR expires).
+    if (qr && config.pairPhone) {
+      if (!pairingRequested) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(config.pairPhone);
+          console.log(
+            `\nPairing code: ${code.match(/.{1,4}/g)?.join("-") ?? code}\n` +
+              "On the bot's phone: WhatsApp → Linked devices → Link a device → " +
+              "Link with phone number instead → enter the code.\n"
+          );
+        } catch (e) {
+          console.error("Pairing code request failed:", e);
+        }
+      }
+    } else if (qr) {
       console.log("\nScan this QR with the bot's WhatsApp (Linked devices → Link a device):\n");
       qrcode.generate(qr, { small: true });
     }

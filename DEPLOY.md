@@ -128,13 +128,17 @@ every handled message logs its parsed intent.
 
 ## Linking a WhatsApp number (first time, or after logout)
 
-The QR must be scanned from a terminal session:
+Link with a pairing code (recommended — nothing to scan) or a QR, from a
+terminal session. For a code, put `SPLIX_PAIR_PHONE=<bot's number, country
+code + digits>` in `/opt/splix/.env` first; the code prints where the QR
+would, and you enter it under *Link with phone number instead*:
 
 ```bash
 ssh "$SPLIX_SERVER"
 systemctl stop splix
-cd /opt/splix && node dist/index.js   # QR prints in the terminal
-# On the phone with the bot's number: WhatsApp → Settings → Linked devices → scan
+cd /opt/splix && node dist/index.js   # pairing code (or QR) prints in the terminal
+# On the bot's phone: WhatsApp → Settings → Linked devices → Link a device →
+#   "Link with phone number instead" + the code (or scan the QR)
 # After "✅ Connected as …": Ctrl-C, then:
 systemctl reset-failed splix   # no-op if it wasn't `failed`; required if it was
 systemctl start splix
