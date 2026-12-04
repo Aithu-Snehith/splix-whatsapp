@@ -5,11 +5,11 @@
   "main": "dist/index.js",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Aithu-Snehith/splix-whatsapp.git"
+    "url": "git+https://github.com/SnehithAithu/splix-whatsapp.git"
   },
-  "homepage": "https://github.com/Aithu-Snehith/splix-whatsapp#readme",
+  "homepage": "https://github.com/SnehithAithu/splix-whatsapp#readme",
   "bugs": {
-    "url": "https://github.com/Aithu-Snehith/splix-whatsapp/issues"
+    "url": "https://github.com/SnehithAithu/splix-whatsapp/issues"
   },
   "engines": {
     "node": ">=20"
